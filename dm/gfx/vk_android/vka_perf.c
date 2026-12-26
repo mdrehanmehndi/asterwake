@@ -39,9 +39,11 @@ static struct {
 } H;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static APerformanceHintSession *g_s; static APerformanceHintSession *g_s_aux; static int g_state;   // 0 not tried, 1 usable, -1 not available / off
+static int g_s_pipe;   // 1 if g_s is an active graphics-pipeline session
 enum { MAXT = 16 };
 static int32_t g_tid[MAXT]; static int g_nt, g_dirty;
 static int32_t g_tid_crit[2]; static int g_ncrit;
+static int32_t g_pipe_tids[2]; static int g_npipe;
 static int32_t g_tid_aux[MAXT]; static int g_naux;
 static int64_t g_target = 16666667;
 
@@ -79,12 +81,10 @@ static int is_critical_thread(void) {
 static void session_update(void) {   // g_mu held
     if (!g_dirty || !g_nt) return;
     g_dirty = 0;
-    if (g_s && H.threads && !g_s_aux && g_ncrit == g_nt && !H.threads(g_s, g_tid_crit, (size_t)g_ncrit)) return;
-    if (g_s && H.close) H.close(g_s);
-    if (g_s_aux && H.close) H.close(g_s_aux);
-    g_s = NULL; g_s_aux = NULL; int pipe = 0;
-    // API 36 EBUSY (16) fix: query platform max graphics pipeline thread count, cap primary pipeline session to 1-2 critical threads (replay + guest main),
-    // step down cleanly on EBUSY (16), and keep auxiliary threads (vk-enc, vk-complete, others) in a secondary plain hint session.
+    // API 36 EBUSY (16) fix: never close an active graphics-pipeline session just to add threads.
+    // On OnePlus Android 16, closeSession() + createSessionUsingConfig() hits EBUSY (16) and drops
+    // to a plain session. Update active sessions in-place with APerformanceHint_setThreads() instead,
+    // and route auxiliary/overflow threads into g_s_aux (a separate plain session).
     int max_pipe = 2;
     if (H.max_pipe_threads && H.get()) {
         int q = H.max_pipe_threads(H.get());
@@ -92,38 +92,79 @@ static void session_update(void) {   // g_mu held
     }
     int use_n = g_ncrit > 0 ? (g_ncrit < max_pipe ? g_ncrit : max_pipe) : (g_nt < max_pipe ? g_nt : max_pipe);
     const int32_t *crit_src = g_ncrit > 0 ? g_tid_crit : g_tid;
-    if (H.cfg_create && H.cfg_tids && H.cfg_target && H.cfg_pipeline && H.create_cfg && VKA_ENV("DM_VK_ADPF_PIPELINE", 1)) {
-        for (int attempt = use_n; attempt >= 1 && !g_s; attempt--) {
-            void *c = H.cfg_create();
-            if (!c) break;
-            H.cfg_tids(c, crit_src, (size_t)attempt); H.cfg_target(c, g_target); H.cfg_pipeline(c, 1);
-            int r = H.create_cfg(H.get(), c, &g_s);
-            if (H.cfg_release) H.cfg_release(c);
-            if (!r && g_s) { pipe = 1; use_n = attempt; break; }
-            g_s = NULL;
-            if (r == 16 || r == -16) {
-                VLOGQ(perf, "ADPF graphics pipeline session of %d thread(s) returned EBUSY (%d): stepping down", attempt, r);
-                continue;
+
+    if (g_s && g_s_pipe) {
+        int same = (use_n == g_npipe);
+        for (int i = 0; same && i < use_n; i++) if (crit_src[i] != g_pipe_tids[i]) same = 0;
+        if (!same && H.threads) {
+            int r = H.threads(g_s, crit_src, (size_t)use_n);
+            if (!r) {
+                g_npipe = use_n;
+                for (int i = 0; i < use_n; i++) g_pipe_tids[i] = crit_src[i];
+                VLOGQ(perf, "ADPF graphics pipeline session updated in-place: %d critical thread(s)", g_npipe);
+            } else {
+                static int n;
+                if (n++ < 4) VLOGQ(perf, "ADPF setThreads(%d) on pipeline session returned %d: keeping existing %d critical thread(s)", use_n, r, g_npipe);
             }
-            static int n; if (n++ < 2) VRED("ADPF graphics pipeline session of %d threads not made (%d): a plain one", attempt, r);
-            break;
+        }
+    } else if (g_s && !g_s_pipe && H.threads) {
+        if (!H.threads(g_s, g_tid, (size_t)g_nt)) return;
+        if (H.close) H.close(g_s);
+        g_s = NULL;
+    } else if (g_s && !g_s_pipe) {
+        if (H.close) H.close(g_s);
+        g_s = NULL;
+    }
+
+    if (!g_s) {
+        g_s_pipe = 0; g_npipe = 0;
+        if (H.cfg_create && H.cfg_tids && H.cfg_target && H.cfg_pipeline && H.create_cfg && VKA_ENV("DM_VK_ADPF_PIPELINE", 1)) {
+            for (int attempt = use_n; attempt >= 1 && !g_s; attempt--) {
+                void *c = H.cfg_create();
+                if (!c) break;
+                H.cfg_tids(c, crit_src, (size_t)attempt); H.cfg_target(c, g_target); H.cfg_pipeline(c, 1);
+                int r = H.create_cfg(H.get(), c, &g_s);
+                if (H.cfg_release) H.cfg_release(c);
+                if (!r && g_s) {
+                    g_s_pipe = 1; g_npipe = attempt;
+                    for (int i = 0; i < attempt; i++) g_pipe_tids[i] = crit_src[i];
+                    break;
+                }
+                g_s = NULL;
+                if (r == 16 || r == -16) {
+                    VLOGQ(perf, "ADPF graphics pipeline session of %d thread(s) returned EBUSY (%d): stepping down", attempt, r);
+                    continue;
+                }
+                static int n; if (n++ < 2) VRED("ADPF graphics pipeline session of %d threads not made (%d): a plain one", attempt, r);
+                break;
+            }
+        }
+        if (!g_s) {
+            g_s = H.create(H.get(), g_tid, (size_t)g_nt, g_target);
+            if (!g_s) { static int n; if (n++ < 2) VRED("ADPF session of %d threads not made", g_nt); }
+            else VLOGQ(perf, "ADPF session: %d threads, target %.2f ms", g_nt, g_target / 1e6);
+            return;
         }
     }
-    if (!g_s) {
-        g_s = H.create(H.get(), g_tid, (size_t)g_nt, g_target);
-        if (!g_s) { static int n; if (n++ < 2) VRED("ADPF session of %d threads not made", g_nt); }
-        else VLOGQ(perf, "ADPF session: %d threads, target %.2f ms", g_nt, g_target / 1e6);
-        return;
-    }
-    // Build secondary plain session for any non-pipeline / overflow threads.
+
+    // Build or update secondary plain session for any non-pipeline / overflow threads without touching g_s.
     int32_t aux[MAXT]; int na = 0;
     for (int i = 0; i < g_nt && na < MAXT; i++) {
         int in_pipe = 0;
-        for (int j = 0; j < use_n; j++) if (g_tid[i] == crit_src[j]) { in_pipe = 1; break; }
+        for (int j = 0; j < g_npipe; j++) if (g_tid[i] == g_pipe_tids[j]) { in_pipe = 1; break; }
         if (!in_pipe) aux[na++] = g_tid[i];
     }
-    if (na > 0) g_s_aux = H.create(H.get(), aux, (size_t)na, g_target);
-    VLOGQ(perf, "ADPF session (graphics pipeline): %d critical thread(s), %d aux plain thread(s), target %.2f ms", use_n, na, g_target / 1e6);
+    if (na > 0) {
+        if (g_s_aux && H.threads && !H.threads(g_s_aux, aux, (size_t)na)) {
+            /* updated in-place */
+        } else {
+            if (g_s_aux && H.close) H.close(g_s_aux);
+            g_s_aux = H.create(H.get(), aux, (size_t)na, g_target);
+        }
+    } else if (g_s_aux && H.close) {
+        H.close(g_s_aux); g_s_aux = NULL;
+    }
+    VLOGQ(perf, "ADPF session (graphics pipeline): %d critical thread(s), %d aux plain thread(s), target %.2f ms", g_npipe, na, g_target / 1e6);
 }
 // The calling thread takes part in frames: into the session (once)
 void vka_perf_thread(int nice) {
@@ -200,7 +241,7 @@ void vka_perf_frame(double period_s) {
     if (!pct) { int dm_fps_cap_get(void); int cap = dm_fps_cap_get(); if (cap > 0) { int64_t c = 1000000000ll / cap; if (tgt < c) tgt = c; } }
     pthread_mutex_lock(&g_mu);
     session_update();
-    if (g_s && tgt != g_target) { g_target = tgt; H.target(g_s, tgt); VLOGQ(perf, "ADPF target %.2f ms", tgt / 1e6); }
+    if (g_s && tgt != g_target) { g_target = tgt; H.target(g_s, tgt); if (g_s_aux) H.target(g_s_aux, tgt); VLOGQ(perf, "ADPF target %.2f ms", tgt / 1e6); }
     if (g_s && pct) {
         if (gpu > 0 && s_total > 0 && s_start > 0) {
             static void *wd; if (!wd) wd = H.wd_create();
@@ -334,7 +375,7 @@ void dm_perf_time_constraint(uint64_t period_ns, uint64_t comp_ns) {
     int dm_fps_cap_get(void); int cap = dm_fps_cap_get();
     if (cap > 0) { uint64_t c = (uint64_t)(1000000000ll / cap); if (period_ns < c) period_ns = c; }
     pthread_mutex_lock(&g_mu);
-    if (!(H.report2 && span_pct()) && period_ns >= 4000000 && period_ns <= 200000000 && (int64_t)period_ns != g_target) { g_target = (int64_t)period_ns; if (g_s) H.target(g_s, g_target); }   // (with DM_VK_ADPF_SPAN vka_perf_frame sets it)
+    if (!(H.report2 && span_pct()) && period_ns >= 4000000 && period_ns <= 200000000 && (int64_t)period_ns != g_target) { g_target = (int64_t)period_ns; if (g_s) H.target(g_s, g_target); if (g_s_aux) H.target(g_s_aux, g_target); }   // (with DM_VK_ADPF_SPAN vka_perf_frame sets it)
     pthread_mutex_unlock(&g_mu);
 }
 // ---------- The [longframe] line's attribution on the Vulkan replay (hle_nvn.c lf_attr's hooks) ----------

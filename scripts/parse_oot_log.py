@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Summarize an Asterwake OoT Android log (or compare baseline vs. candidate)."""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+
+def parse_log(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+
+    d: dict = {
+        "path": str(path),
+        "lines": len(lines),
+        "build_commit": None,
+        "hotfix_loaded": None,
+        "hotfix_sha": None,
+        "rollback": None,
+        "caps": None,
+        "gmem_hits": 0,
+        "gmem_errs": 0,
+        "pace_3d": [],
+        "rc_3d": [],
+        "mesh_3d": [],
+        "ram_samples": [],
+        "swap_clamped": None,
+        "adpf_sessions": [],
+        "adpf_ebusy": 0,
+        "adpf_mode": None,
+        "probe_last": None,
+        "crash": None,
+        "stopped": None,
+    }
+
+    re_commit = re.compile(r"\[dm\] build: commit ([0-9a-f]+)")
+    re_hf_load = re.compile(r"\[hotfix\] Tier 3 loaded hotfix \S+ sha256=([0-9a-f]{64})")
+    re_hf_rb = re.compile(r"\[hotfix\] (auto-rollback|Tier 3 skipped|blocklisted).*")
+    re_caps = re.compile(r"\[probe0\] caps: (.+)")
+    re_gmem_hit = re.compile(r"raw global memory replay: vertex shader .* \((\d+) site")
+    re_gmem_err = re.compile(r"raw global memory replay failed")
+    re_pace = re.compile(
+        r"pace up to frame (\d+) \(([0-9.]+) s\): .*?; ([0-9.]+) fps; "
+        r"GPU busy p50/p90 ([0-9.]+)/([0-9.]+) ms, "
+        r"recording start to GPU end p50/p90 ([0-9.]+)/([0-9.]+) ms; "
+        r"replay recording ([0-9.]+) ms a frame \(its CPU ([0-9.]+)\), ([0-9.]+) draws; "
+        r"GPU clock floor ([^;]+); ADPF ([^;]+); window (\d+) fps, panel ([0-9.]+) Hz; "
+        r"thermal (-?\d+), headroom ([0-9.nan]+); CPU MHz ([^;]+); GPU MHz ([^;]+)"
+    )
+    re_rc = re.compile(
+        r"render conditions: per frame ([0-9.]+) decided by the CPU .*?, "
+        r"([0-9.]+) unknown and drawn .*?, ([0-9.]+) on the GPU .*?; "
+        r"unknown by reason: switch off ([0-9.]+),.*?GPU results read ([0-9.]+) blocks "
+        r"\(([0-9.]+) not read\): ([0-9.]+) skipped on the GPU"
+    )
+    re_mesh = re.compile(
+        r"mesh draws through compute: (\d+) draws in (\d+) batches .*?, (\d+) render passes split"
+    )
+    re_ram = re.compile(
+        r"RAM saver: budget ([0-9.]+) MiB, total ([0-9.]+) MiB "
+        r"\(anon ([0-9.]+), swap ([0-9.]+), GPU ([0-9.]+) MiB.*?\), "
+        r"allocated cache ([0-9.]+) MiB, cap ([0-9.]+) MiB, .*?"
+        r"saver evicted (\d+) images \(([0-9.]+) MiB\)"
+    )
+    re_probe = re.compile(
+        r"\[probe0\] frame=(\d+) mesh_draws=(\d+) mesh_batches=(\d+) "
+        r"render_pass_splits=(\d+) arena_bytes_peak=(\d+) occl_queries=(\d+) ndsr_intercept_hits=(\d+)"
+    )
+
+    for ln in lines:
+        if (m := re_commit.search(ln)) and not d["build_commit"]:
+            d["build_commit"] = m.group(1)
+        if m := re_hf_load.search(ln):
+            d["hotfix_loaded"] = True
+            d["hotfix_sha"] = m.group(1)
+        if m := re_hf_rb.search(ln):
+            d["rollback"] = m.group(0)
+        if m := re_caps.search(ln):
+            d["caps"] = m.group(1)
+        if m := re_gmem_hit.search(ln):
+            d["gmem_hits"] += 1
+        if re_gmem_err.search(ln):
+            d["gmem_errs"] += 1
+        if "ADPF graphics pipeline session" in ln and "EBUSY" in ln:
+            d["adpf_ebusy"] += 1
+        if "ADPF session" in ln:
+            d["adpf_sessions"].append(ln.split("ADPF session", 1)[1].lstrip(": ").strip())
+        if "RAM saver swap-pressure:" in ln:
+            d["swap_clamped"] = ln.split("RAM saver swap-pressure:", 1)[1].strip()
+        if m := re_pace.search(ln):
+            rec = {
+                "frame": int(m.group(1)),
+                "fps": float(m.group(3)),
+                "gpu_p50": float(m.group(4)),
+                "gpu_p90": float(m.group(5)),
+                "span_p50": float(m.group(6)),
+                "span_p90": float(m.group(7)),
+                "rec_ms": float(m.group(8)),
+                "rec_cpu": float(m.group(9)),
+                "draws": float(m.group(10)),
+                "floor": m.group(11).strip(),
+                "adpf": m.group(12).strip(),
+                "thermal": int(m.group(15)),
+                "headroom": m.group(16),
+                "cpu_mhz": m.group(17).strip(),
+            }
+            d["adpf_mode"] = rec["adpf"]
+            if rec["draws"] >= 500:
+                d["pace_3d"].append(rec)
+        if m := re_rc.search(ln):
+            rec = {
+                "cpu": float(m.group(1)),
+                "unknown": float(m.group(2)),
+                "on_gpu": float(m.group(3)),
+                "switch_off": float(m.group(4)),
+                "blocks_read": float(m.group(5)),
+                "blocks_unread": float(m.group(6)),
+                "skipped_gpu": float(m.group(7)),
+            }
+            if rec["unknown"] + rec["on_gpu"] >= 50:
+                d["rc_3d"].append(rec)
+        if m := re_mesh.search(ln):
+            draws_n = int(m.group(1))
+            if draws_n >= 1000:
+                d["mesh_3d"].append({
+                    "draws": draws_n,
+                    "batches": int(m.group(2)),
+                    "splits": int(m.group(3)),
+                })
+        if m := re_ram.search(ln):
+            d["ram_samples"].append({
+                "budget": float(m.group(1)),
+                "total": float(m.group(2)),
+                "anon": float(m.group(3)),
+                "swap": float(m.group(4)),
+                "gpu": float(m.group(5)),
+                "cache": float(m.group(6)),
+                "cap": float(m.group(7)),
+                "evict_n": int(m.group(8)),
+                "evict_mb": float(m.group(9)),
+            })
+        if m := re_probe.search(ln):
+            d["probe_last"] = {
+                "frame": int(m.group(1)),
+                "mesh_draws": int(m.group(2)),
+                "mesh_batches": int(m.group(3)),
+                "splits": int(m.group(4)),
+                "arena_peak": int(m.group(5)),
+                "occl_queries": int(m.group(6)),
+                "ndsr_hits": int(m.group(7)),
+            }
+        if "SIGSEGV" in ln or "SIGABRT" in ln or "Fatal signal" in ln:
+            d["crash"] = ln
+        if "[nxlaunch] stopped" in ln:
+            d["stopped"] = ln
+
+    return d
+
+
+def avg(xs: list[float]) -> float | None:
+    return sum(xs) / len(xs) if xs else None
+
+
+def fmt_summary(d: dict) -> dict[str, str]:
+    pace = d["pace_3d"]
+    # Use steady-state windows (drop the first loading window if >=3 windows exist).
+    steady = pace[1:] if len(pace) >= 3 else pace
+    rc = d["rc_3d"]
+    rc_last = rc[-1] if rc else None
+    mesh = d["mesh_3d"]
+    mesh_last = mesh[-1] if mesh else None
+    ram = d["ram_samples"]
+
+    hf = "unknown"
+    if d["hotfix_loaded"]:
+        hf = f"YES ({d['hotfix_sha'][:12]}...)"
+    elif d["rollback"]:
+        hf = f"ROLLED BACK ({d['rollback'][:48]})"
+    elif d["build_commit"]:
+        hf = f"bundled ({d['build_commit']})"
+
+    if steady:
+        gpu_s = f"{avg([x['gpu_p50'] for x in steady]):.1f} / {avg([x['gpu_p90'] for x in steady]):.1f} ms"
+        fps_s = f"{avg([x['fps'] for x in steady]):.1f} fps"
+        draws_s = f"{avg([x['draws'] for x in steady]):.0f}"
+        rec_s = f"{avg([x['rec_ms'] for x in steady]):.1f} ms (CPU {avg([x['rec_cpu'] for x in steady]):.1f})"
+        last_p = steady[-1]
+        therm_s = f"thermal={last_p['thermal']}, headroom={last_p['headroom']}, CPU={last_p['cpu_mhz']}"
+    else:
+        gpu_s = fps_s = draws_s = rec_s = therm_s = "n/a (no 3D pace)"
+
+    splits_s = f"{mesh_last['splits']} (in {mesh_last['batches']} batches / {mesh_last['draws']} draws)" if mesh_last else "n/a"
+
+    if rc_last:
+        rc_s = (
+            f"on_gpu={rc_last['on_gpu']:.1f}/f, skipped_gpu={rc_last['skipped_gpu']:.1f}/f, "
+            f"switch_off={rc_last['switch_off']:.1f}/f"
+        )
+    else:
+        rc_s = "n/a"
+
+    if ram:
+        pk_gpu = max(x["gpu"] for x in ram)
+        pk_swap = max(x["swap"] for x in ram)
+        ev_n = max(x["evict_n"] for x in ram)
+        ev_mb = max(x["evict_mb"] for x in ram)
+        last_cap = ram[-1]["cap"]
+        ram_s = f"peak GPU={pk_gpu:.0f} MiB, peak swap={pk_swap:.0f} MiB, evicted={ev_n} ({ev_mb:.1f} MiB), last cap={last_cap:.0f} MiB"
+    else:
+        ram_s = "n/a"
+
+    adpf_last = d["adpf_sessions"][-1] if d["adpf_sessions"] else "n/a"
+    adpf_s = f"{adpf_last} | EBUSY={d['adpf_ebusy']}"
+
+    caps_s = d["caps"] if d["caps"] else "MISSING"
+    gmem_s = f"hits={d['gmem_hits']}, errs={d['gmem_errs']}"
+    probe_s = (
+        f"f={d['probe_last']['frame']} ndsr={d['probe_last']['ndsr_hits']} occl={d['probe_last']['occl_queries']}"
+        if d["probe_last"]
+        else "n/a"
+    )
+
+    return {
+        "File": Path(d["path"]).name,
+        "Commit / Hotfix": hf,
+        "Build Commit": d["build_commit"] or "n/a",
+        "[probe0] caps": caps_s,
+        "Kokiri 3D FPS (steady)": fps_s,
+        "GPU busy p50/p90": gpu_s,
+        "Replay rec / CPU": rec_s,
+        "Draws / frame": draws_s,
+        "render_pass_splits (300f)": splits_s,
+        "render conditions": rc_s,
+        "GMEM replay VS": gmem_s,
+        "RAM saver": ram_s,
+        "Swap clamp": d["swap_clamped"] or "not triggered",
+        "ADPF": adpf_s,
+        "Thermal / CPU MHz": therm_s,
+        "Last [probe0]": probe_s,
+        "Crash": d["crash"] or "none",
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("logs", nargs="+", type=Path, help="One or more OoT log files")
+    ap.add_argument("--boot-log", type=Path, default=None, help="Optional hotfix_boot.log for Tier 3 status")
+    args = ap.parse_args()
+
+    boot_info = None
+    if args.boot_log and args.boot_log.is_file():
+        bt = args.boot_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        relevant = [l for l in bt if "[hotfix]" in l][-4:]
+        boot_info = relevant
+
+    rows = [fmt_summary(parse_log(p)) for p in args.logs]
+    keys = list(rows[0].keys())
+    if len(rows) == 1:
+        for k in keys:
+            print(f"{k:26s}: {rows[0][k]}")
+    else:
+        col_w = 26
+        val_w = max(28, min(58, max(len(r[k]) for r in rows for k in keys)))
+        header = f"{'Metric':<{col_w}}" + "".join(f" | {r['File']:<{val_w}}" for r in rows)
+        print(header)
+        print("-" * len(header))
+        for k in keys[1:]:
+            print(f"{k:<{col_w}}" + "".join(f" | {r[k]:<{val_w}}" for r in rows))
+
+    if boot_info:
+        print("\nRecent hotfix_boot.log lines:")
+        for l in boot_info:
+            print("  " + l)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

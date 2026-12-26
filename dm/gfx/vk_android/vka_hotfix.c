@@ -8,6 +8,8 @@
 #include <unistd.h>
 
 static _Atomic int g_lock_cleared;
+static _Atomic int g_caps_ready;
+static char g_caps_line[256];
 static _Atomic uint64_t g_arena_bytes_peak;
 static _Atomic uint64_t g_occl_queries;
 static _Atomic uint64_t g_ndsr_hits;
@@ -25,6 +27,12 @@ void vka_hotfix_frame_presented(uint64_t frame) {
     if (frame < 30) return;
     if (atomic_load_explicit(&g_lock_cleared, memory_order_relaxed)) return;
     if (atomic_exchange(&g_lock_cleared, 1)) return;
+#if defined(__ANDROID__)
+    /* Re-emit startup caps once Frame 30 is live so latest.log always captures them. */
+    if (atomic_load_explicit(&g_caps_ready, memory_order_acquire) && g_caps_line[0]) {
+        VLOGQ(dev, "%s", g_caps_line);
+    }
+#endif
     const char *lock = getenv("DM_HOTFIX_LOCK");
     if (!lock || !*lock) return;
     if (unlink(lock) == 0) {
@@ -97,16 +105,19 @@ void vka_hotfix_probe_caps(VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceFeatures2
         .pNext = tail,
     };
     if (tail) get_f2(pd, &f2);
-    VLOGQ(dev, "[probe0] caps: FSR_KHR=%d (pipeline=%d attachment=%d primitive=%d) TILE_SHADING_QCOM=%d (enabled=%d per_tile_draw=%d per_tile_dispatch=%d apron=%d)",
-          has_fsr,
-          has_fsr ? (int)fsr.pipelineFragmentShadingRate : 0,
-          has_fsr ? (int)fsr.attachmentFragmentShadingRate : 0,
-          has_fsr ? (int)fsr.primitiveFragmentShadingRate : 0,
-          has_ts,
-          has_ts ? (int)ts.tileShading : 0,
-          has_ts ? (int)ts.tileShadingPerTileDraw : 0,
-          has_ts ? (int)ts.tileShadingPerTileDispatch : 0,
-          has_ts ? (int)ts.tileShadingApron : 0);
+    snprintf(g_caps_line, sizeof g_caps_line,
+             "[probe0] caps: FSR_KHR=%d (pipeline=%d attachment=%d primitive=%d) TILE_SHADING_QCOM=%d (enabled=%d per_tile_draw=%d per_tile_dispatch=%d apron=%d)",
+             has_fsr,
+             has_fsr ? (int)fsr.pipelineFragmentShadingRate : 0,
+             has_fsr ? (int)fsr.attachmentFragmentShadingRate : 0,
+             has_fsr ? (int)fsr.primitiveFragmentShadingRate : 0,
+             has_ts,
+             has_ts ? (int)ts.tileShading : 0,
+             has_ts ? (int)ts.tileShadingPerTileDraw : 0,
+             has_ts ? (int)ts.tileShadingPerTileDispatch : 0,
+             has_ts ? (int)ts.tileShadingApron : 0);
+    atomic_store_explicit(&g_caps_ready, 1, memory_order_release);
+    VLOGQ(dev, "%s", g_caps_line);
 #else
     (void)pd; (void)get_f2; (void)enum_ext;
 #endif

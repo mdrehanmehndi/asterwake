@@ -934,7 +934,7 @@ static void *gate_main(void *arg) {
 static void gate_ev_free(void *p) { if (!vka_hung()) vk.vkDestroyEvent(V.dev, (VkEvent)(uintptr_t)p, NULL); }
 uint64_t vka_gate_add(volatile uint32_t *w, uint32_t mode, uint32_t value, uint64_t fence, uint64_t park_ns, VkEvent *ev) {
     if (ev) *ev = VK_NULL_HANDLE;
-    if (vka_hung()) return 0;
+    if (vka_hung() || !vka_ok() || !V.dev || !vk.vkCreateSemaphore) return 0;
     static int ev_on = -1; if (ev_on < 0) { const char *e = getenv("DM_VK_GATE_EVENT"); ev_on = (!e || atoi(e)) && vk.vkCreateEvent && vk.vkSetEvent && vk.vkCmdWaitEvents && vk.vkDestroyEvent; }
     pthread_mutex_lock(&g_gmu);
     if (!g_gate_up) {
