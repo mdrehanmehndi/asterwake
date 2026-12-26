@@ -23,6 +23,9 @@ def parse_log(path: Path) -> dict:
         "gmem_hits": 0,
         "gmem_errs": 0,
         "pace_3d": [],
+        "timing_3d": [],
+        "major_faults": [],
+        "ndsr_mode": None,
         "rc_3d": [],
         "mesh_3d": [],
         "ram_samples": [],
@@ -67,6 +70,16 @@ def parse_log(path: Path) -> dict:
     re_probe = re.compile(
         r"\[probe0\] frame=(\d+) mesh_draws=(\d+) mesh_batches=(\d+) "
         r"render_pass_splits=(\d+) arena_bytes_peak=(\d+) occl_queries=(\d+) ndsr_intercept_hits=(\d+)"
+        r"(?: gmem_vs=(\d+) gmem_sites=(\d+) sgsr2_evals=(\d+) sgsr2_depth=(\d+) sgsr2_resets=(\d+))?"
+    )
+    re_timing = re.compile(
+        r"\[nvn\] timing up to frame (\d+): frame time p50 ([0-9.]+) / p95 ([0-9.]+) / max ([0-9.]+) ms"
+    )
+    re_lf = re.compile(
+        r"\[longframe\] frame (\d+) .*?page faults (\d+) major / (\d+) minor"
+    )
+    re_ndsr = re.compile(
+        r"NDSR upscaler(?: replaced by)? (?:DM_VK_NDSR=\d+ \([^)]+\)|[^:]+: \d+x\d+ -> \d+x\d+)"
     )
 
     for ln in lines:
@@ -150,7 +163,28 @@ def parse_log(path: Path) -> dict:
                 "arena_peak": int(m.group(5)),
                 "occl_queries": int(m.group(6)),
                 "ndsr_hits": int(m.group(7)),
+                "gmem_vs": int(m.group(8)) if m.group(8) is not None else None,
+                "gmem_sites": int(m.group(9)) if m.group(9) is not None else None,
+                "sgsr2_evals": int(m.group(10)) if m.group(10) is not None else None,
+                "sgsr2_depth": int(m.group(11)) if m.group(11) is not None else None,
+                "sgsr2_resets": int(m.group(12)) if m.group(12) is not None else None,
             }
+        if m := re_timing.search(ln):
+            d["timing_3d"].append({
+                "frame": int(m.group(1)),
+                "p50": float(m.group(2)),
+                "p95": float(m.group(3)),
+                "max": float(m.group(4)),
+            })
+        if m := re_lf.search(ln):
+            d["major_faults"].append(int(m.group(2)))
+        if re_ndsr.search(ln):
+            if "NDSR upscaler replaced by" in ln:
+                d["ndsr_mode"] = ln.split("NDSR upscaler replaced by ", 1)[1].split(" (DM_VK_NDSR", 1)[0].strip()
+            elif d["ndsr_mode"] is None and "NDSR upscaler:" in ln:
+                d["ndsr_mode"] = ln.split("NDSR upscaler: ", 1)[1].split(" from network", 1)[0].strip()
+        if "NDSR SGSR 2 (" in ln:
+            d["ndsr_mode"] = ln.split("NDSR ", 1)[1].strip()
         if "SIGSEGV" in ln or "SIGABRT" in ln or "Fatal signal" in ln:
             d["crash"] = ln
         if "[nxlaunch] stopped" in ln:
@@ -215,10 +249,28 @@ def fmt_summary(d: dict) -> dict[str, str]:
     adpf_s = f"{adpf_last} | EBUSY={d['adpf_ebusy']}"
 
     caps_s = d["caps"] if d["caps"] else "MISSING"
-    gmem_s = f"hits={d['gmem_hits']}, errs={d['gmem_errs']}"
+    pl = d["probe_last"]
+    if pl and pl.get("gmem_vs") is not None:
+        gmem_s = f"vs={pl['gmem_vs']} sites={pl['gmem_sites']} (log hits={d['gmem_hits']}, errs={d['gmem_errs']})"
+    else:
+        gmem_s = f"hits={d['gmem_hits']}, errs={d['gmem_errs']}"
+    if pl and pl.get("sgsr2_evals") is not None:
+        sgsr2_s = f"evals={pl['sgsr2_evals']} depth={pl['sgsr2_depth']} resets={pl['sgsr2_resets']}"
+    else:
+        sgsr2_s = "n/a"
+    if d["timing_3d"]:
+        tlast = d["timing_3d"][-1]
+        frame_s = f"{tlast['p50']:.1f} / {tlast['p95']:.1f} ms (max {tlast['max']:.0f}, f={tlast['frame']})"
+    else:
+        frame_s = "n/a"
+    if d["major_faults"]:
+        mf = d["major_faults"]
+        mf_s = f"n={len(mf)} mean={avg([float(x) for x in mf]):.0f} max={max(mf)}"
+    else:
+        mf_s = "0"
     probe_s = (
-        f"f={d['probe_last']['frame']} ndsr={d['probe_last']['ndsr_hits']} occl={d['probe_last']['occl_queries']}"
-        if d["probe_last"]
+        f"f={pl['frame']} ndsr={pl['ndsr_hits']} occl={pl['occl_queries']}"
+        if pl
         else "n/a"
     )
 
@@ -227,14 +279,18 @@ def fmt_summary(d: dict) -> dict[str, str]:
         "Commit / Hotfix": hf,
         "Build Commit": d["build_commit"] or "n/a",
         "[probe0] caps": caps_s,
+        "NDSR mode": d["ndsr_mode"] or "n/a",
         "Kokiri 3D FPS (steady)": fps_s,
         "GPU busy p50/p90": gpu_s,
+        "Whole frame p50/p95": frame_s,
         "Replay rec / CPU": rec_s,
         "Draws / frame": draws_s,
         "render_pass_splits (300f)": splits_s,
         "render conditions": rc_s,
         "GMEM replay VS": gmem_s,
+        "SGSR 2 counters": sgsr2_s,
         "RAM saver": ram_s,
+        "Major faults (longframe)": mf_s,
         "Swap clamp": d["swap_clamped"] or "not triggered",
         "ADPF": adpf_s,
         "Thermal / CPU MHz": therm_s,

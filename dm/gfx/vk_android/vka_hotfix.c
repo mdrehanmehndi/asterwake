@@ -13,6 +13,11 @@ static char g_caps_line[256];
 static _Atomic uint64_t g_arena_bytes_peak;
 static _Atomic uint64_t g_occl_queries;
 static _Atomic uint64_t g_ndsr_hits;
+static _Atomic uint64_t g_gmem_vs_hits;
+static _Atomic uint64_t g_gmem_vs_sites;
+static _Atomic uint64_t g_sgsr2_evals;
+static _Atomic uint64_t g_sgsr2_depth_hits;
+static _Atomic uint64_t g_sgsr2_cam_resets;
 
 /* Exported ABI guard checked by HotfixLoader / nxlaunch before executing the runtime. */
 __attribute__((visibility("default")))
@@ -30,7 +35,7 @@ void vka_hotfix_frame_presented(uint64_t frame) {
 #if defined(__ANDROID__)
     /* Re-emit startup caps once Frame 30 is live so latest.log always captures them. */
     if (atomic_load_explicit(&g_caps_ready, memory_order_acquire) && g_caps_line[0]) {
-        VLOGQ(dev, "%s", g_caps_line);
+        VLOG("%s", g_caps_line);
     }
 #endif
     const char *lock = getenv("DM_HOTFIX_LOCK");
@@ -53,6 +58,18 @@ void vka_hotfix_note_occl_query(void) {
 
 void vka_hotfix_note_ndsr_hit(void) {
     atomic_fetch_add_explicit(&g_ndsr_hits, 1, memory_order_relaxed);
+}
+
+void vka_hotfix_note_gmem_vs(int sites) {
+    if (sites <= 0) return;
+    atomic_fetch_add_explicit(&g_gmem_vs_hits, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_gmem_vs_sites, (uint64_t)sites, memory_order_relaxed);
+}
+
+void vka_hotfix_note_sgsr2(int used_depth, int cam_reset) {
+    atomic_fetch_add_explicit(&g_sgsr2_evals, 1, memory_order_relaxed);
+    if (used_depth) atomic_fetch_add_explicit(&g_sgsr2_depth_hits, 1, memory_order_relaxed);
+    if (cam_reset) atomic_fetch_add_explicit(&g_sgsr2_cam_resets, 1, memory_order_relaxed);
 }
 
 /* Phase 0 startup capability probe: Fragment Shading Rate + Qualcomm Tile Shading.
@@ -117,7 +134,7 @@ void vka_hotfix_probe_caps(VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceFeatures2
              has_ts ? (int)ts.tileShadingPerTileDispatch : 0,
              has_ts ? (int)ts.tileShadingApron : 0);
     atomic_store_explicit(&g_caps_ready, 1, memory_order_release);
-    VLOGQ(dev, "%s", g_caps_line);
+    VLOG("%s", g_caps_line);
 #else
     (void)pd; (void)get_f2; (void)enum_ext;
 #endif
@@ -128,14 +145,24 @@ void vka_hotfix_stats_line(uint64_t frame) {
     uint64_t arena_peak = atomic_load_explicit(&g_arena_bytes_peak, memory_order_relaxed);
     uint64_t occl = atomic_load_explicit(&g_occl_queries, memory_order_relaxed);
     uint64_t ndsr = atomic_load_explicit(&g_ndsr_hits, memory_order_relaxed);
-    VLOGQ(perf, "[probe0] frame=%llu mesh_draws=%llu mesh_batches=%llu render_pass_splits=%llu arena_bytes_peak=%llu occl_queries=%llu ndsr_intercept_hits=%llu",
+    uint64_t gvs = atomic_load_explicit(&g_gmem_vs_hits, memory_order_relaxed);
+    uint64_t gsites = atomic_load_explicit(&g_gmem_vs_sites, memory_order_relaxed);
+    uint64_t sg2 = atomic_load_explicit(&g_sgsr2_evals, memory_order_relaxed);
+    uint64_t sg2d = atomic_load_explicit(&g_sgsr2_depth_hits, memory_order_relaxed);
+    uint64_t sg2r = atomic_load_explicit(&g_sgsr2_cam_resets, memory_order_relaxed);
+    VLOGQ(perf, "[probe0] frame=%llu mesh_draws=%llu mesh_batches=%llu render_pass_splits=%llu arena_bytes_peak=%llu occl_queries=%llu ndsr_intercept_hits=%llu gmem_vs=%llu gmem_sites=%llu sgsr2_evals=%llu sgsr2_depth=%llu sgsr2_resets=%llu",
           (unsigned long long)frame,
           (unsigned long long)vka_memu_n_draws,
           (unsigned long long)vka_memu_n_batches,
           (unsigned long long)vka_memu_n_splits,
           (unsigned long long)arena_peak,
           (unsigned long long)occl,
-          (unsigned long long)ndsr);
+          (unsigned long long)ndsr,
+          (unsigned long long)gvs,
+          (unsigned long long)gsites,
+          (unsigned long long)sg2,
+          (unsigned long long)sg2d,
+          (unsigned long long)sg2r);
 #else
     (void)frame;
 #endif

@@ -13,6 +13,7 @@
 #include "game_profile.h"
 #include "vka_spvpatch.h"
 #include "vka_spv_gmem_replay.h"
+#include "vka_hotfix.h"
 #include "vka_layerreq.h"
 #include "vka_cachefile.h"
 #include "vka_modmap.h"
@@ -622,6 +623,7 @@ static void gmem_replay_vs(const vka_shlib *L, const dmsh_vk_entry *e, uint32_t 
     if (o) {
         free(*w); *w = o; *nb = on * 4;
         if (sites > 0) {
+            vka_hotfix_note_gmem_vs(sites);
             static _Atomic int hit_n;
             int k = atomic_fetch_add(&hit_n, 1) + 1;
             if ((k & (k - 1)) == 0) VLOG("raw global memory replay: vertex shader %016llx (%d site%s, #%d)", (unsigned long long)e->key, sites, sites == 1 ? "" : "s", k);

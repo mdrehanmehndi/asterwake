@@ -162,8 +162,10 @@
     X(DM_VK_FSR_SHARP,           0.25, live, present, "", 0, "=<stops>: DM_VK_FSR's RCAS sharpening in stops: 0 is the strongest, each stop halves it (AMD's scale,...") \
     X(DM_VK_GATE_EVENT,          VKS_AT_USE, restart, sync, "", 0, "0: a gate (a GPU wait for an event the CPU sets, DM_VK_EVENT_GATE) has no host event: the gated work waits...") \
     X(DM_VK_GMEM_REACH,          0, restart, mem, "", 0, "=<MiB>: with DM_VK_SB_PEEK, each 64-bit word among the first 32 of a peeked storage buffer that lies in a...") \
+    X(DM_VK_GMEM_REPLAY,         1, restart, shader, "", 0, "1: rewrite straight-line vertex-shader GMEM_MAP helpers inline at load (vka_spv_gmem_replay.c); 0 off") \
     X(DM_VK_GPL,                 VKS_AT_USE, restart, pso, "", 0, "0: graphics pipeline libraries off: a pipeline the cache lacks is made whole instead of linked from stage...") \
     X(DM_VK_GPL_GIVEUP,          3, live, pso, "", 0, "=<n>: graphics pipeline libraries are turned off for the run after n refused pre-rasterization libraries...") \
+    X(DM_VK_GPL_PAR_FS,          0, restart, pso, "", 0, "1: compile GPL fragment shader libraries in parallel beside their pre-rasterization library") \
     X(DM_VK_GPL_PROBE,           0, live, pso, "", 0, "1: the first refused pre-rasterization library runs a probe that makes it again with one thing changed at a...") \
     X(DM_VK_GPUPROF,             0, live, perf, "", 0, "=<n>: times one frame in n step by step with GPU timestamps between the full barriers: gpu prof: lines with...") \
     X(DM_VK_GPUPROF_LIST,        0, live, perf, "", 0, "1: with DM_VK_GPUPROF, logs every step of the timed frame in order (source line, draws, ops, pass)") \
@@ -315,8 +317,9 @@
     X(DM_VK_NANSCAN_LINES,       VKS_AT_USE, restart, nan, "", 0, "=<n>: with DM_VK_NANSCAN, the most result lines logged in a run (default 200)") \
     X(DM_VK_NANSCAN_SERIAL,      VKS_AT_USE, restart, nan, "", 0, "=<serial>: with DM_VK_NANSCAN=2, split only passes into the image of that texture serial (default any)") \
     X(DM_VK_NANSCAN_STEP,        VKS_AT_USE, restart, nan, "", 0, "=<n>: with DM_VK_NANSCAN=2, the pass is ended and scanned after every n draws") \
-    X(DM_VK_NDSR,                4, live, present, "", 0, "NDSR replacement, including experimental FSR 4.1 Lite (5)") \
+    X(DM_VK_NDSR,                4, live, present, "", 0, "NDSR replacement: 0 network, 1 stretch, 2 FSR 1, 3 SGSR 2 temporal, 4 SGSR 1, 5 FSR 4.1 Lite") \
     X(DM_VK_NDSR_INPUT,          VKS_AT_USE, live, present, "", 0, "linear / sqrt: what the NDSR network's input holds when DM_VK_NDSR replaces it; sqrt squares the result") \
+    X(DM_VK_NDSR_JITTER,         0, live, present, "", 0, "=<n>: Halton(2,3) jitter phase count (e.g. 16) for NDSR SGSR 2 temporal upscaling (DM_VK_NDSR=3)") \
     X(DM_VK_NDSR_SHARP,          0.25, live, present, "", 0, "=<stops>: how much FSR sharpens after scaling up in place of the neural upscaler: 0 the most, each stop...") \
     X(DM_VK_OBJCOUNT,            1, restart, mem, "", 0, "0: no Vulkan objects live (made in all): line beside the memory maps line: the replay's live images, image...") \
     X(DM_VK_OCCLUSION,           1, restart, sync, "", 0, "0: samples-passed reports are not counted with Vulkan occlusion queries: every one writes 1, as before...") \

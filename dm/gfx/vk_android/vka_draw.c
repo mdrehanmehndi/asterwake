@@ -51,6 +51,10 @@ static int g_vattr_clear = 1;   // DM_VK_VATTR_CLEAR: a BindVertexAttribState re
                                 // 0 = the old merge, where the attributes past its count keep the earlier binds' formats and offsets
 uint64_t vka_n_rp;   // render passes the draws opened (vka_exec.c replay statistics)
 static uint64_t g_draws, g_skipped, g_dispatches;
+static uint64_t g_ndsr_depth_serial;
+static uint64_t g_ndsr_cam_frame;
+static float g_ndsr_cam_prev[16];
+static int g_ndsr_cam_valid, g_ndsr_cam_reset, g_ndsr_cam_logged;
 static uint64_t g_skip_dev[VKS_N];   // the skips the warning counts by cause (vka_skipwarn.h: the device's, shaders missing from the pack), also counted in g_skipped; read by vka_draw_skips
 // The cause of a draw or dispatch skipped for its shaders (resolve's bad): a shader the pack's library does not have (VKA_BAD_MISSING) is the pack's, not the driver's
 // What a skipped draw counts for the skipped-work notice (vka_skipwarn.h): a refused shader is the driver's; a shader the pack's library lacks is counted as missing only
@@ -744,7 +748,11 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
             VkImageView v = lv < im->levels && nl ? vka_view(im, im->f.vk, nl > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, im->aspect, lv, 1, l0, nl, NULL) : VK_NULL_HANDLE;
             if (v) {
                 da = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = v, .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-                if (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) { dp = &da; R.df = im->f.vk; }
+                if (im->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+                    dp = &da; R.df = im->f.vk;
+                    if (im->samples == 1 && (im->usage & VK_IMAGE_USAGE_SAMPLED_BIT) && im->w >= 320 && im->h >= 180)
+                        g_ndsr_depth_serial = im->serial;
+                }
                 if (im->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) { sp = &da; R.sf = im->f.vk; }
                 samples = im->samples; fb_im[nfb] = im; fb_lv[nfb++] = lv; s_im[8] = im; s_lv[8] = lv; s_nl[8] = nl;
                 uint32_t lw = im->w >> lv ? im->w >> lv : 1, lh = im->h >> lv ? im->h >> lv : 1;
@@ -1718,7 +1726,43 @@ static inline __attribute__((always_inline)) int stage_write_descriptors(const v
             case VKA_R_BUF: ok = storage ? ssbo_desc(r[i].addr, r[i].size, bi, &physical) : ubo_desc(r[i].addr, r[i].size, bi);
                 if (ok && storage && (r[i].flags & DMSH_VK_BF_RW)) vka_tex_gw_opaque(physical, bi->range);   // the shader may store into it
                 if (ok && storage) sb_peek_note(sh->key, st, &r[i]);
-                if (ok && !storage) ub_peek_note(sh->key, st, &r[i]);
+                if (ok && !storage) {
+                    ub_peek_note(sh->key, st, &r[i]);
+                    if (r[i].size >= 0x3400 && r[i].size <= 0x3600 && r[i].addr) {
+                        uint64_t nf_ = vka_frame();
+                        if (nf_ != g_ndsr_cam_frame) {
+                            g_ndsr_cam_frame = nf_;
+                            uint32_t off_ = (uint32_t)VKA_ENV("DM_VK_NDSR_CAM_OFF", 0);
+                            if ((uint64_t)off_ + sizeof g_ndsr_cam_prev <= r[i].size) {
+                                float m_[16];
+                                if (cpu_read(r[i].addr + off_, m_, sizeof m_)) {
+                                    int finite_ = 1, nz_ = 0;
+                                    for (int j_ = 0; j_ < 16; j_++) {
+                                        if (!isfinite(m_[j_])) { finite_ = 0; break; }
+                                        if (m_[j_] != 0.0f) nz_ = 1;
+                                    }
+                                    if (finite_ && nz_) {
+                                        if (!g_ndsr_cam_logged) {
+                                            g_ndsr_cam_logged = 1;
+                                            VLOG("NDSR SGSR 2: camera-matrix UBO candidate %#llx (size %#llx, off %#x)",
+                                                 (unsigned long long)r[i].addr, (unsigned long long)r[i].size, off_);
+                                        }
+                                        if (g_ndsr_cam_valid) {
+                                            float dmax_ = 0.0f;
+                                            for (int j_ = 0; j_ < 16; j_++) {
+                                                float d_ = fabsf(m_[j_] - g_ndsr_cam_prev[j_]);
+                                                if (d_ > dmax_) dmax_ = d_;
+                                            }
+                                            if (dmax_ > VKA_ENVF("DM_VK_NDSR_CUT_THRESH", 20.0f)) g_ndsr_cam_reset = 1;
+                                        }
+                                        memcpy(g_ndsr_cam_prev, m_, sizeof m_);
+                                        g_ndsr_cam_valid = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if (ok) sb_watch_use(sh->key, st, &r[i], storage, bi);
                 break;
             case VKA_R_C1: if (sh->c1_len) *bi = (VkDescriptorBufferInfo){sh->c1.buf, sh->c1.off, (sh->c1_len + 15) & ~(VkDeviceSize)15}; else ok = 0; break;
@@ -3959,6 +4003,26 @@ static int ndsr_sgsr(int tin, int tout, vka_img *a, vka_img *b, VkFormat fb, int
              unorm_mode == 1 ? "bilinear" : unorm_mode == 3 ? "nearest" : "SGSR 1", a->w, a->h, b->w, b->h, unorm ? "sRGB, decoded to linear (opaque alpha)" : sq ? "sqrt(colour), squared at the end" : "linear", stores[store]); }
     return 1;
 }
+static int ndsr_sgsr2(int tin, int tout, vka_img *a, vka_img *b, VkFormat fb, int sq) {
+    (void)fb;
+    if (!(a->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(b->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) return 0;
+    VkImageLayout la = VK_IMAGE_LAYOUT_GENERAL, lb = VK_IMAGE_LAYOUT_GENERAL;
+    VkImageView va = vka_tex_id_view_rec(tin, g_cb, 1, 0, &la);
+    vka_tex_id_view_rec(tout, g_cb, 1, 1, &lb);
+    if (!va || la != VK_IMAGE_LAYOUT_GENERAL || lb != VK_IMAGE_LAYOUT_GENERAL) return 0;
+    vka_img *di = g_ndsr_depth_serial ? vka_tex_acquire(g_ndsr_depth_serial) : NULL;
+    if (di && (!(di->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || !(di->usage & VK_IMAGE_USAGE_SAMPLED_BIT))) {
+        vka_tex_drop(di);
+        di = NULL;
+    }
+    int cam_reset = g_ndsr_cam_reset;
+    g_ndsr_cam_reset = 0;
+    int rc = vka_dlss_ndsr_sgsr2(g_cb, va, a->w, a->h, di, b, b->w, b->h, sq, cam_reset, VKA_ENV("DM_VK_NDSR_JITTER", 16));
+    if (di) vka_tex_drop(di);
+    if (!rc) return 0;
+    vka_hotfix_note_sgsr2(rc == 2, cam_reset);
+    return 1;
+}
 // ---------- Dispatch order ----------
 // NVN orders a dispatch against the work after it only through the game's barriers (nvnCommandBufferBarrier: ORDER_PRIMITIVES, the invalidations), which the replay
 // records as full barriers (vka_exec.c OP_BARRIER), or narrower between dispatches (vka_gbar.c). The replay used to record a full barrier after every dispatch as well: consecutive dispatches never overlapped, and
@@ -4214,7 +4278,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
       // overrides what the input is taken to hold, for every network replaced
       int net = known || ndsr_iface(sh[5]);
       if (net && mode != last) {   // a change of choice: logged once, the blit's line again
-        static const char *const name[] = {"the game's network", "a bilinear stretch", "FSR 1", "the nearest texel", "SGSR 1", "FSR 4.1 Lite"};
+        static const char *const name[] = {"the game's network", "a bilinear stretch", "FSR 1", "SGSR 2 (GSR2 3-pass CS)", "SGSR 1", "FSR 4.1 Lite"};
         VLOGQ(present, "NDSR upscaler: DM_VK_NDSR=%d (%s) from network %016llx's next dispatch on%s", mode, mode >= 0 && mode <= 5 ? name[mode] : "the game's network (unknown value)",
              (unsigned long long)sh[5]->key, last < 0 ? "" : " (a live change)");
         last = mode; noted = 0;
@@ -4269,6 +4333,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
 #ifdef NX_FSR4_LITE
         if (fits && mode == 5 && ndsr_fsr4(tin, tout, a, b, fb, sq)) { vka_img_drawn(b); crash_dispatch("upscaler replacement", sh[5]->key); g_dispatches++; return; }   // FSR 4.1 Lite (DM_VK_NDSR=5); where it is not done, SGSR 1
 #endif
+        if (fits && mode == 3 && (ndsr_sgsr2(tin, tout, a, b, fb, sq) || ndsr_sgsr(tin, tout, a, b, fb, sq, 0) || ndsr_fsr(tin, tout, a, b, fb, sq, 0))) { vka_img_drawn(b); crash_dispatch("upscaler replacement", sh[5]->key); g_dispatches++; return; }   // SGSR 2 (GSR2 3-pass CS), else SGSR 1, else FSR 1
         if (fits && mode >= 4 && (ndsr_sgsr(tin, tout, a, b, fb, sq, 0) || ndsr_fsr(tin, tout, a, b, fb, sq, 0))) { vka_img_drawn(b); crash_dispatch("upscaler replacement", sh[5]->key); g_dispatches++; return; }   // SGSR 1, else FSR 1
         // FSR 1, or for sqrt(colour) every mode (a blit cannot square), as compute passes; then the blit; else the network
         if (fits && (mode == 2 || sq) && ndsr_fsr(tin, tout, a, b, fb, sq, mode == 2 ? 0 : mode == 3 ? 2 : 1)) { vka_img_drawn(b); crash_dispatch("upscaler replacement", sh[5]->key); g_dispatches++; return; }

@@ -55,7 +55,7 @@ typedef struct {
     uint8_t *has_set, *has_bind, *gone_id;
     fn_span_t funcs[GR_MAX_FUNCS];
     fn_kind_t kinds[GR_MAX_FUNCS];
-    int nfuncs, main_fn_idx, main_calls;
+    int nfuncs, main_fn_idx, main_calls, main_labels;
     uint32_t *out;
     size_t out_n, out_cap;
     int err_oom;
@@ -421,15 +421,18 @@ static int find_func_index(const gr_ctx_t *c, uint32_t fid) {
 
 static int check_main_body(gr_ctx_t *c, uint8_t *written) {
     const fn_span_t *mf = &c->funcs[c->main_fn_idx];
-    int labels = 0, saw_nonvar = 0;
+    int labels = 0, saw_nonvar = 0, saw_ret = 0;
     size_t last = mf->last_ins;
     if (last <= mf->first_ins + 2u || (c->w[ins_of(c, last - 1u)] & 0xffffu) != OP_RET) return 0;
     for (size_t i = mf->first_ins + 1u; i < last; i++) {
         size_t p = ins_of(c, i);
         uint32_t op = c->w[p] & 0xffffu, len = c->w[p] >> 16;
-        if (op == OP_LABEL) { if (++labels > 1) return 0; continue; }
+        if (op == OP_LABEL) { labels++; continue; }
         if (op == OP_VAR) { if (saw_nonvar || len < 4u || c->w[p + 3] != SC_FUNC) return 0; continue; }
         saw_nonvar = 1;
+        if (op == OP_LMERGE) return 0; /* loops stay unrewritten */
+        if (op == OP_RET) { if (i != last - 1u || saw_ret) return 0; saw_ret = 1; continue; }
+        if (op == OP_BR || op == OP_BRC || op == OP_SMERGE || op == OP_PHI || op == OP_SWITCH) continue;
         if (is_run_breaker(op)) return 0;
         if (op == OP_STORE) {
             uint32_t var = 0, sc = 0;
@@ -437,7 +440,7 @@ static int check_main_body(gr_ctx_t *c, uint8_t *written) {
             if (sc == SC_PRIV) written[var] = 1;
         } else if (op == OP_LOAD) {
             uint32_t var = 0, sc = 0;
-            if (trace_store_sc(c, c->w[p + 3], &var, &sc) && sc == SC_PRIV && !written[var]) return 0;
+            if (labels == 1 && trace_store_sc(c, c->w[p + 3], &var, &sc) && sc == SC_PRIV && !written[var]) return 0;
         } else if (op == OP_CALL) {
             int fi = len == 6u ? find_func_index(c, c->w[p + 3]) : -1;
             if (fi < 0) return 0;
@@ -446,7 +449,8 @@ static int check_main_body(gr_ctx_t *c, uint8_t *written) {
             c->main_calls++;
         }
     }
-    return labels == 1 && c->main_calls > 0 && c->main_calls <= GR_MAX_CALLS;
+    c->main_labels = labels;
+    return labels >= 1 && c->main_calls > 0 && c->main_calls <= GR_MAX_CALLS;
 }
 
 static int verify_no_surviving_calls(const gr_ctx_t *c) {
@@ -759,7 +763,10 @@ static void emit_main_and_body(gr_ctx_t *c) {
     { uint32_t a[3] = {more, h, m}; emit_ins(c, OP_BRC, a, 3); }
     emit_ins(c, OP_LABEL, &m, 1); emit_ins(c, OP_RET, NULL, 0); emit_ins(c, OP_FN_END, NULL, 0);
     { uint32_t a[4] = {void_ty, body_id, 0u, fn_ty}; emit_ins(c, OP_FN, a, 4); }
-    int first = 1;
+    /* Only emit the inline first-call seed block in single-block main(); in multi-block
+       acyclic CFGs, splitting a block would invalidate downstream OpPhi incoming labels.
+       The outer replay loop already learns the first missed address cleanly. */
+    int first = (c->main_labels == 1);
     for (size_t i = mf->first_ins + 1u; i <= mf->last_ins; i++) {
         size_t p = ins_of(c, i);
         uint32_t op = c->w[p] & 0xffffu, len = c->w[p] >> 16;

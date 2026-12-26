@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # LMKD-proof OoT Kokiri Forest benchmark runner (staged at /data/local/tmp/oot_runner.sh).
 # Executes inside Shizuku uid=2000 shell domain, outside Termux's app cgroup.
-# Usage: sh /data/local/tmp/oot_runner.sh <label> [override_env_file] [steady_secs] [max_wait_3d]
+# Usage: sh /data/local/tmp/oot_runner.sh <label> [override_env_file] [steady_secs] [max_wait_3d] [pan]
 
 set -u
 
@@ -9,6 +9,7 @@ LABEL="${1:-run}"
 OVR_FILE="${2:-}"
 STEADY_SECS="${3:-35}"
 MAX_WAIT_3D="${4:-90}"
+PAN="${5:-0}"
 
 PKG="dev.asterwake.android.opt"
 ACT="${PKG}/.Launch"
@@ -30,6 +31,11 @@ OUT_STATUS="${LOGS}/bench_${LABEL}.status"
 # Derived from TouchControls.java (scale=1.0, u=2.256, rFace=56.4 px). NEVER tap B (Cancel).
 TAP_A_X=2912
 TAP_A_Y=1649
+# Right stick center for --pan slow horizontal camera stress swipes (rRight=121.8, m=31.6).
+RSTICK_X=2847
+RSTICK_Y=1967
+RSTICK_R_X=2955
+RSTICK_L_X=2739
 
 STATUS="FAIL: interrupted"
 ENV_SAVED=0
@@ -200,11 +206,14 @@ if [ "$ENTERED_3D" -eq 0 ]; then
     exit 1
 fi
 
-# Phase 3: collect steady Kokiri Forest telemetry (30-35s or >=300 3D frames, capped at 55s).
+# Phase 3: collect steady Kokiri Forest telemetry.
+# Static mode: 30-35s or >=300 3D frames (capped at 55s).
+# Pan mode (PAN=1): full STEADY_SECS with slow repeatable right-stick swipes (capped at STEADY_SECS+25s).
 F0=$(grep -oE 'pace up to frame [0-9]+' "$LATEST" 2>/dev/null | tail -n 1 | awk '{print $NF}')
 [ -n "$F0" ] || F0=0
 T_3D=$(date +%s)
-note "collecting steady telemetry from frame ~${F0} for ${STEADY_SECS}s"
+PAN_DIR=1
+note "collecting steady telemetry from frame ~${F0} for ${STEADY_SECS}s (pan=${PAN})"
 
 while true; do
     NOW=$(date +%s)
@@ -214,11 +223,26 @@ while true; do
     FCUR=$(grep -oE 'pace up to frame [0-9]+' "$LATEST" 2>/dev/null | tail -n 1 | awk '{print $NF}')
     [ -n "$FCUR" ] || FCUR=0
     DFR=$((FCUR - F0))
-    if [ "$S_ELAPSED" -ge "$STEADY_SECS" ] || [ "$DFR" -ge 300 ] || [ "$S_ELAPSED" -ge 55 ]; then
-        note "steady capture complete: ${S_ELAPSED}s, +${DFR} frames (f=${FCUR})"
-        break
+    if [ "$PAN" -eq 1 ]; then
+        if [ "$S_ELAPSED" -ge "$STEADY_SECS" ] || [ "$S_ELAPSED" -ge $((STEADY_SECS + 25)) ]; then
+            note "pan capture complete: ${S_ELAPSED}s, +${DFR} frames (f=${FCUR})"
+            break
+        fi
+        if [ "$PAN_DIR" -eq 1 ]; then
+            input swipe "$RSTICK_X" "$RSTICK_Y" "$RSTICK_R_X" "$RSTICK_Y" 1500 >/dev/null 2>&1 || true
+            PAN_DIR=0
+        else
+            input swipe "$RSTICK_X" "$RSTICK_Y" "$RSTICK_L_X" "$RSTICK_Y" 1500 >/dev/null 2>&1 || true
+            PAN_DIR=1
+        fi
+        sleep 0.5
+    else
+        if [ "$S_ELAPSED" -ge "$STEADY_SECS" ] || [ "$DFR" -ge 300 ] || [ "$S_ELAPSED" -ge 55 ]; then
+            note "steady capture complete: ${S_ELAPSED}s, +${DFR} frames (f=${FCUR})"
+            break
+        fi
+        sleep 2
     fi
-    sleep 2
 done
 
 STATUS="OK"

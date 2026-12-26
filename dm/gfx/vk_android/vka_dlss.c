@@ -43,7 +43,7 @@ enum { G_NT = sizeof G_TUNES / sizeof G_TUNES[0], G_CLARITY0 = 3 };
 static float ovr(float v, float o) { return isnan(o) ? v : o; }
 static struct {
     int state; VkDescriptorSetLayout dsl; VkPipelineLayout lay; VkPipeline p[NPIPE]; VkSampler ns, ls; int blit_ok; VkFormat blit_fmt;
-    wimg t, e, r, ycc, mda[2], mdc, luma[2], h[2];   // FSR 1: t (render size); both: e (scene colour), r (RCAS); GSR2: ycc, mda, mdc, luma (render size), h (history)
+    wimg t, e, r, ycc, mda[2], mdc, luma[2], h[2], zmv, zdep;   // FSR 1: t; both: e, r; GSR2: ycc, mda, mdc, luma, h, zmv/zdep (NDSR SGSR 2 fallback)
     int m, hc, lmode; uint64_t n; float lsig[20];
 } D;
 
@@ -160,6 +160,107 @@ int vka_dlss_scale(VkCommandBuffer cb, VkImageView in, int sx, int sy, int iw, i
     return vka_dlss_scale_alpha(cb, in, sx, sy, iw, ih, tw, th, in, (float)sx, (float)sy, iw, ih, tw, th, d, dl, dx, dy, ow, oh, enc);
 }
 int vka_dlss_ready(void) { return dl_ready(); }
+
+static float gsr2_halton(uint32_t idx, uint32_t base) {
+    float f = 1.0f, r = 0.0f;
+    while (idx > 0) { f /= (float)base; r += f * (float)(idx % base); idx /= base; }
+    return r;
+}
+
+// Snapdragon GSR2 3-pass compute (vka_gsr2_spv.h, BSD-3-Clause) wired into an NDSR compute slot (DM_VK_NDSR=3).
+// Reuses GSR2's convert -> activate -> upscale -> RCAS pipeline with live scene depth (when matching render size),
+// Halton(2,3) jitter (DM_VK_NDSR_JITTER, default 16), and 0x3500 camera-cut resets. Zero-MV fallback image is used
+// because agl_ndsr_vr_light is purely spatial (no game MV texture). Returns 1 on success, 0 on fallback.
+int vka_dlss_ndsr_sgsr2(VkCommandBuffer cb, VkImageView cv, uint32_t iw, uint32_t ih, vka_img *di, vka_img *dst, uint32_t ow, uint32_t oh, int sq, int cam_reset, int jitter_n) {
+    if (!cv || !dst || !iw || !ih || !ow || !oh || !dl_ready()) return 0;
+    if (dst->f.kind || !blit_dst_ok(dst)) return 0;
+    if (sq && !VKA_ENV("DM_VK_NDSR_SQ_GSR2", 1)) return 0;
+
+    int f = 0, g;
+    if (!(g = wimg_get(cb, &D.ycc, iw, ih)) || !(g = wimg_get(cb, &D.mdc, iw, ih))) return 0;
+    if (!(g = wimg_get(cb, &D.zmv, iw, ih))) return 0;
+    for (int k = 0; k < 2; k++) {
+        if (!(g = wimg_get(cb, &D.mda[k], iw, ih))) return 0; f |= g == 2;
+        if (!(g = wimg_get(cb, &D.luma[k], iw, ih))) return 0; f |= g == 2;
+        if (!(g = wimg_get(cb, &D.h[k], ow, oh))) return 0; f |= g == 2;
+    }
+    if (!wimg_get(cb, &D.e, ow, oh) || !wimg_get(cb, &D.r, ow, oh)) return 0;
+    if (D.lmode != 13) f = 1;
+
+    uint32_t dlv = 0;
+    VkImageView dv = (di && (di->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && di->w == iw && di->h == ih && vka_img_lv(di, &dlv))
+                         ? src_view(di, dlv, VK_IMAGE_ASPECT_DEPTH_BIT, 0) : VK_NULL_HANDLE;
+    int used_depth = (dv != VK_NULL_HANDLE);
+    if (!dv) {
+        if (!wimg_get(cb, &D.zdep, iw, ih)) return 0;
+        dv = D.zdep.view;
+    }
+    vka_barrier(cb);
+
+    int ti = VKA_ENV("DM_VK_GSR2_TUNE", -1), cl = VKA_ENV("DM_VK_GSR2_CLARITY", 2);
+    cl = cl < 0 ? 0 : cl > 4 ? 4 : cl;
+    if (ti < 0 || ti >= G_NT) ti = G_CLARITY0 + cl;
+    g_tune T = G_TUNES[ti];
+    T.vrej = ovr(T.vrej, VKA_ENVF("DM_VK_GSR2_VREJ", NAN));
+    T.vlo = ovr(T.vlo, VKA_ENVF("DM_VK_GSR2_VLO", NAN));
+    T.vk = ovr(T.vk, VKA_ENVF("DM_VK_GSR2_VK", NAN));
+    T.sfcap = ovr(T.sfcap, VKA_ENVF("DM_VK_GSR2_SFCAP", NAN));
+    T.mvnear = ovr(T.mvnear, VKA_ENVF("DM_VK_GSR2_MVNEAR", NAN));
+    T.boxmotw = ovr(T.boxmotw, VKA_ENVF("DM_VK_GSR2_BOXMOTW", NAN));
+    T.bsmov = ovr(T.bsmov, VKA_ENVF("DM_VK_GSR2_BSMOV", NAN));
+
+    float sharp = VKA_ENVF("DM_VK_DLSS_SHARP", 15);
+    sharp = sharp < 0 ? 0 : sharp > 100 ? 100 : sharp;
+    sharp /= 100.0f;
+    float kfov = VKA_ENVF("DM_VK_GSR2_KFOV", 1.0f);
+    float minlerp = VKA_ENVF("DM_VK_GSR2_MINLERP", 0.3f);
+    float hmin = VKA_ENVF("DM_VK_GSR2_HMIN", 0.1f);
+    float hsmov = T.hsmov < 0 ? T.hscale : T.hsmov;
+
+    float jx = 0.0f, jy = 0.0f;
+    if (jitter_n > 0) {
+        uint32_t ph = (uint32_t)(D.n % (uint64_t)jitter_n) + 1u;
+        jx = gsr2_halton(ph, 2u) - 0.5f;
+        jy = gsr2_halton(ph, 3u) - 0.5f;
+    }
+
+    float rst = (cam_reset || f) ? 1.0f : 0.0f;
+    struct { float rs[2], rr[2], mvs[2], kfov, reset; int32_t cbase[2]; float vrej, vlo, vk, pad[19]; } pc3 = {
+        {(float)iw, (float)ih}, {1.0f / iw, 1.0f / ih}, {0.0f, 0.0f}, kfov, rst, {0, 0}, T.vrej, T.vlo, T.vk, {0}};
+    int m = D.m ^ 1;
+    { VkImageView in[4] = {dv, cv, D.zmv.view, dv}; VkSampler sm[4] = {D.ns, D.ns, D.ns, D.ns}; dpass(cb, P_GCONV, in, sm, D.ycc.view, D.mda[m].view, &pc3, iw, ih); }
+    { VkImageView in[4] = {D.luma[m ^ 1].view, D.mda[m].view, D.ycc.view, D.mda[m ^ 1].view}; VkSampler sm[4] = {D.ns, D.ns, D.ns, D.ns}; dpass(cb, P_GACT, in, sm, D.mdc.view, D.luma[m].view, &pc3, iw, ih); }
+    D.m = m;
+
+    int cur = D.hc ^ 1;
+    float area = (float)ow * oh / ((float)iw * ih), sr = area * area * area;
+    struct { float rs[2], os[2], rr[2], orr[2], jit[2], scale[2], minlerp, reset; int32_t tm, tap9; float hmin, motw, boxtol, boxmotw, hscale, mlo, mrcp, hsmov, afmot, bsmov, hcr, mvnear, pad[4]; } pc1 = {
+        {(float)iw, (float)ih}, {(float)ow, (float)oh}, {1.0f / iw, 1.0f / ih}, {1.0f / ow, 1.0f / oh}, {jx, jy}, {(float)ow / iw, sr < T.sfcap ? sr : T.sfcap}, minlerp, rst, 1, 1,
+        hmin, T.motw, T.boxtol3, T.boxmotw, T.hscale, T.mlo, T.mhi > T.mlo ? 1.0f / (T.mhi - T.mlo) : 0.0f, hsmov, T.afmot, T.bsmov, T.hcr, T.mvnear, {0}};
+    _Static_assert(sizeof pc1 == 128 && sizeof pc3 == 128, "push constants");
+    { VkImageView in[4] = {D.h[D.hc].view, D.mdc.view, D.ycc.view, D.ycc.view}; VkSampler sm[4] = {D.ls, D.ls, D.ns, D.ns}; dpass(cb, P_GUP, in, sm, D.h[cur].view, D.e.view, &pc1, ow, oh); }
+    D.hc = cur;
+
+    struct { uint32_t con0[4]; int32_t size[2], itm, enc; float abase[2], ascale[2], arcp[2]; int32_t pad[18]; } pr = {
+        {fbits(sharp), 0, 0, 0}, {(int32_t)ow, (int32_t)oh}, 1, 0, {jx, jy}, {(float)iw / ow, (float)ih / oh}, {1.0f / iw, 1.0f / ih}, {0}};
+    _Static_assert(sizeof pr == 128, "push constants");
+    { VkImageView in[4] = {D.e.view, cv}; VkSampler sm[4] = {D.ns, D.ls}; dpass(cb, P_RCAS, in, sm, D.r.view, VK_NULL_HANDLE, &pr, ow, oh); }
+
+    VkImageBlit bl = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0, 0, 0}, {(int32_t)ow, (int32_t)oh, 1}}};
+    vk.vkCmdBlitImage(cb, D.r.img, VK_IMAGE_LAYOUT_GENERAL, dst->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_NEAREST);
+    vka_barrier(cb);
+
+    static uint32_t lw, lh, lo;
+    if (D.lmode != 13 || iw != lw || ih != lh || ow != lo) {
+        lw = iw; lh = ih; lo = ow;
+        VLOG("NDSR SGSR 2 (GSR2 3-pass CS + RCAS): %ux%u -> %ux%u, depth=%s, jitter=%d, sq=%d%s",
+             iw, ih, ow, oh, used_depth ? "live" : "fallback-zero", jitter_n, sq,
+             sq ? " (note: sqrt input passed directly; DM_VK_NDSR_SQ_GSR2=0 falls back to SGSR 1)" : "");
+    }
+    D.lmode = 13;
+    D.n++;
+    return used_depth ? 2 : 1;
+}
 
 int vka_dlss_run(VkCommandBuffer cb, const p_dlss *o, int mode, vka_img *s, uint32_t sl, VkFormat sfmt, int sx, int sy, int iw, int ih, vka_img *d, uint32_t dl, int enc, int dx, int dy, int ow, int oh) {
     if (mode < 2 || mode > 3 || !dl_ready()) return 0;
