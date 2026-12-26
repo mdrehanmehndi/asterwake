@@ -23,6 +23,7 @@
 #include "vka_wbfollow.h"
 #include "vka_rplist.h"
 #include "vka_vdef.h"
+#include "vka_hotfix.h"
 #include <math.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -4234,7 +4235,7 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         if (vka_env_str("DM_VK_NDSR_INPUT", iv, sizeof iv) > 0 && iv[0]) sq = !strcmp(iv, "sqrt") ? 1 : !strcmp(iv, "linear") ? 0 : sq;
         int fits = a && b && sq >= 0 && a->aspect == VK_IMAGE_ASPECT_COLOR_BIT && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT && a->samples <= 1 && b->samples <= 1
                    && !unorm_pair && (known || fb == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
-        if (fits || unorm_spatial) atomic_store_explicit(&g_ndsr_fits, 1, memory_order_relaxed);
+        if (fits || unorm_spatial) { atomic_store_explicit(&g_ndsr_fits, 1, memory_order_relaxed); vka_hotfix_note_ndsr_hit(); }
         if (!on) goto ndsr_net;   // DM_VK_NDSR=0: the network itself
         if ((mode == 1 || mode == 3 || mode >= 4) && unorm_spatial) {
           if (!vka_ndsr_sgsr_unorm_geometry(a, b, sq)) {

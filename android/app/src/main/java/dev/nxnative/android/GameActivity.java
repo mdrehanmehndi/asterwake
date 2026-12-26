@@ -818,6 +818,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         genv.addAll(envLines(Prefs.gameEnv(this, id)));
         genv.addAll(quietEnv(new File(files, "env-" + id + ".txt")));
         GpuDriver.queryWaitEnv(this, id, genv);
+        String hfDriver = HotfixLoader.stageDriverIfPresent(this);
+        if (hfDriver != null) genv.add("DM_VK_DRIVER=" + hfDriver);
+        genv.addAll(HotfixLoader.readTier1Env());
         String[] denv = Readiness.gameEnv(genv, PROTECTED);
         readinessEnv = denv.length;
         probedChoice = probedChoice(denv, id);
@@ -1153,7 +1156,8 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             File temp = mkdirs(GpuCacheLease.cacheDirectory(files, id, runProfileKey));
             if (!takeGpuCache(GpuCacheLease.scope(getNoBackupFilesDir(), id, runProfileKey))) return;
             stats.offline = ComputeProgress.read(ComputeProgress.file(this, temp, id));
-            if (readinessHold(id)) return;   // after the pack's own checks (a missing pack says so first), before the save is locked or anything is written
+            setGameStateCompat(true);
+        if (readinessHold(id)) return;   // after the pack's own checks (a missing pack says so first), before the save is locked or anything is written
             if (!layerReady) { prepareLayer(id, packDir, temp); return; }
             // A .nup used where it is (PickedNup): the host gets a descriptor of it, fd:<n>/<name>, wherever it would get the file's path (DM_ROMFS, the add-on links);
             // it stays open for this process's life, and the host duplicates it for each image it opens (nup_image.h)
@@ -1227,6 +1231,10 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
                 sceneNote = SceneRes.note(scenes, sceneName, ov);
             }
             Mods.addTo(env, ModsUi.overlay(this, id));   // the player's mods (Game settings › Mods), after the Resolution choice's overlay; a DM_ROMFS_OVERLAY line of the user's comes later and wins
+            HotfixLoader.prependRomfsOverlay(env);       // Tier 5: highest-priority layer (hle_fs.c matches left-to-right)
+            File hfPack = HotfixLoader.packOverlayDir(id);
+            if (hfPack != null) env.add("DM_VK_PACK_OVERLAY=" + hfPack.getAbsolutePath());
+            HotfixLoader.addLockEnv(this, env);
             String resNote = resPresets.isEmpty() ? null   // the choice in force, for the log: which preset (or Advanced), and the window and scene it gave
                     : "[nxlaunch] resolution " + Prefs.resolutionChoice(this, id) + (Prefs.resPreset(this, id).isEmpty() ? " (nothing chosen: the earlier settings' match or the default)" : "")
                     + ": window " + Prefs.startWindow(this, id) + ", scene " + (sceneName.isEmpty() ? "the game's own palette" : sceneName);
@@ -1246,6 +1254,9 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             if (Prefs.debugLogs(this)) env.add("DM_LOG=all");   // Debug logs (Settings); a DM_LOG line of the player's (user, next) wins: the last line wins
             env.addAll(user);
             GpuDriver.queryWaitEnv(this, id, env);
+            String hfDriver = HotfixLoader.stageDriverIfPresent(this);
+            if (hfDriver != null) env.add("DM_VK_DRIVER=" + hfDriver);
+            env.addAll(HotfixLoader.readTier1Env());   // Tier 1: highest-precedence env overrides before Vulkan init
             env.add("NX_STEADY_DIR=" + getNoBackupFilesDir().getAbsolutePath());
             env.add("NX_BOOT_ID=" + steadyBootId());
             for (String k : Readiness.unknownSwitches(user, KNOWN_SWITCHES)) unknownNotes.add(Readiness.unknownLine(k, switchFrom(k, files, id), KNOWN_SWITCHES));
@@ -1284,6 +1295,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             runNx = nx;
             nx = null;
             hostRunning = true;
+            setGameStateCompat(false);
             Companion.start(this, id, pack, game);
             HomeKeeper.start(this);
             runIntent = new Intent(getIntent());
@@ -1986,7 +1998,25 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
         if (started) Native.motionRotation(getDisplay().getRotation());
     }
 
+    private void setGameStateCompat(boolean loading) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        try {
+            android.app.GameManager gm = getSystemService(android.app.GameManager.class);
+            if (gm != null) {
+                gm.setGameState(new android.app.GameState(
+                        loading,
+                        loading ? android.app.GameState.MODE_CONTENT : android.app.GameState.MODE_GAMEPLAY_UNINTERRUPTIBLE));
+            }
+        } catch (Throwable ignored) {}
+    }
+
     @Override public void surfaceCreated(SurfaceHolder h) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && ThorProfile.OOT.equals(titleId())) {
+            int cap = Prefs.limited(titleId()) ? Prefs.paceCap(this, titleId()) : Prefs.fpsCap(this, titleId());
+            if (cap == 30) {
+                h.getSurface().setFrameRate(30.0f, android.view.Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            }
+        }
         Native.setSurface(h.getSurface());
         playSurface = true;
         updatePlayTime();

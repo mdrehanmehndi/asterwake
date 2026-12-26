@@ -50,7 +50,7 @@ shader_note	Ocarina of Time shaders
 # Android: the host's frame limiter's default is 60 fps, the game's own top rate (the launcher's Frame rate cap, 60 / 45 / 40 / 30 / 20, and DM_FPS_LIMIT override it). Until
 # 2026-11-11 it was 30: Link's house ran 37-38 fps from cool and 27-32 once hot, the phone 23 C warmer over a run; at 30 every frame is 33.3 ms and it warms 12 C (README.md
 # "Profile"). The maintainer chose the game's own rate as the start; 30 is one tap away in the in-game panel
-fps_limit	60
+fps_limit	30
 # Android: two pixel shaders whose draws later drawing covers (a sky-like layer: 6 draws of the first and 2 of the second cost 34 of 77 ms of GPU time at Link's house on an
 # Adreno 740 with Turnip). The launcher's Game settings offer "Skip hidden layers (experimental)" for them (DM_VK_SKIP_FS), off by default: judged by eye in
 # Kokiri Forest and Link's house only. 5684f5e658eda176 is out since 2026-11-16: in Castle Town it is a lit material nothing covers (stalls, barrels, stone walls, signboards),
@@ -106,15 +106,16 @@ res_preset_from	max-performance	performance
 # Kokiri Forest): the phone's own Qualcomm driver draws this game 1.5-2x faster than Turnip; Performance and Full vegetation off take 3.7 and 1.6 ms off a 42.7 ms GPU frame.
 # Gate (STOPGAP, cause inside the driver open; README.md "Recommended settings on Qualcomm phones", Forgejo #182): Qualcomm's 2023 driver 0x802a4035 (Adreno 740, AYN Thor)
 # crashed in a burst of pipeline compiles, so the system driver is recommended only from driver.version 0x80320000 (0x80320040 and 0x8034a02c ran well), keyed on the reported version
-recommend	driver.id=8,driver.version>=0x80320000	driver=system
-# Performance is the default unless the player chooses a resolution. See README.md "Recommended settings on Qualcomm phones".
-# Full vegetation starts on everywhere since 2026-12-05 (the player's pick: the whole picture is worth its ~1.6 ms); turning it off in Game settings still saves that time
-recommend	any	res_preset=performance	vegetation=on
+# Default zero-touch OoT profile for OnePlus Pad 2 (SM8650 / Adreno 750): bundled Universal v3 driver, 30 FPS cap, Hold 60 off, Full vegetation on, SGSR 1, Balanced (720p fixed). See README.md "Profile" and "Resolution presets".
+# (Upstream driver=system recommendation omitted so bundled Universal v3 stays active out of the box.)
+recommend	any	fps_cap=30	hold60=off	upscaler=sgsr1	res_preset=medium	vegetation=on	skip_query_waits=on	option.DM_VK_OCCLUSION=off
 # AYN Thor with Turnip, measured in field combat and town traversal. See README.md "Asterwake on Adreno 740".
 # The Hyrule Field long-route read-ahead and pool-release comparisons are in README.md "Asterwake on Adreno 740".
-recommend	gpu.vendor=0x5143,gpu.device=0x43050a01,driver.id=18	fps_cap=60	hold60=off	skip_layers=off	upscaler=sgsr1	vegetation=on	keep_gpu_up=on	pso_async=on	predict_pipelines=on	option.DM_OOT_FPS_UNLOCK=on	option.DM_VK_PREWARM=on	option.DM_VK_PSO_SLOTS=on	option.DM_VK_RC_GPU=on	option.DM_MEM_KEEP_MB=on	option.DM_VK_UNPLACE_ASYNC=on	option.DM_VK_RAWLOAD=on	option.DM_OOT_SHORT_YIELD=on	option.DM_VK_REPLAY_HOT=on	option.DM_VK_PUSH_DELTA=on	option.DM_VK_FIRST_EDGES_AFTER_UPLOAD=on	option.DM_VK_OOT_LIGHT_ATLAS_PREFETCH=on	option.DM_VK_OCCLUSION=on
+recommend	gpu.vendor=0x5143,gpu.device=0x43050a01,driver.id=18	fps_cap=30	hold60=off	skip_layers=off	upscaler=sgsr1	res_preset=medium	vegetation=on	keep_gpu_up=on	pso_async=on	predict_pipelines=on	option.DM_OOT_FPS_UNLOCK=on	option.DM_VK_PREWARM=on	option.DM_VK_PSO_SLOTS=on	option.DM_VK_RC_GPU=on	option.DM_MEM_KEEP_MB=on	option.DM_VK_UNPLACE_ASYNC=on	option.DM_VK_RAWLOAD=on	option.DM_OOT_SHORT_YIELD=on	option.DM_VK_REPLAY_HOT=on	option.DM_VK_PUSH_DELTA=on	option.DM_VK_FIRST_EDGES_AFTER_UPLOAD=on	option.DM_VK_OOT_LIGHT_ATLAS_PREFETCH=on	option.DM_VK_OCCLUSION=off
 # Keep real counts and batch query waits on the bundled v3 driver. See README.md "Asterwake on Adreno 740".
 recommend	gpu.vendor=0x5143,gpu.device=0x43050a01,driver.id=18,feature.bundled_query_wait_v3=1	skip_query_waits=on	option.DM_VK_OCCLUSION=off
+# SM8650 / Adreno 750 (and other Adreno Turnip) zero-touch defaults: keep real occlusion counts + batch query waits, GPL on by default. See README.md "Asterwake on Adreno 740".
+recommend	gpu.vendor=0x5143,driver.id=18	skip_query_waits=on	option.DM_VK_OCCLUSION=off
 # Advanced › 3D scene (testers): fixed scales, labelled by scale (the launcher adds the size at the Advanced window where it has an output row). Names kept from before the
 # presets: a stored choice keeps working (ResPresets.current maps it to a preset where one matches)
 scene_scale	720p	0.6133	fixed	Fixed 0.6133

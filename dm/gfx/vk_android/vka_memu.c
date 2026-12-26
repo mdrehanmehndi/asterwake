@@ -10,6 +10,7 @@
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vka_memu.h"
+#include "vka_hotfix.h"
 #include "vka_memu_abi.h"
 #include "vka_memu_size.h"
 #include "vka_memu_helpers_spv.h"
@@ -327,6 +328,7 @@ int vka_memu_arena(VkCommandBuffer cb, VkBuffer *buf, VkBuffer *ctl, uint32_t *c
         vk.vkCmdFillBuffer(cb, a->ctl, 0, 64, 0);   // (outside a pass; the batch's barrier after it)
     }
     arena *a = &g_ar[g_cur]; *buf = g_big.buf; *ctl = a->ctl; *cap = a->words;
+    vka_hotfix_note_arena_bytes((uint64_t)a->words * 4u);
     return fresh ? 2 : 1;
 }
 // DM_VK_GPUPROF: the next free word of the current arena's control buffer past its control words (*off: its byte offset in the buffer), for the replay to copy a

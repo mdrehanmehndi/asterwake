@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "vka_tstick.h"
+#include "vka_hotfix.h"
 
 typedef struct { uint64_t serial; p_set_rt rt; int has_rt; p_scissor sc; int has_sc; int64_t copy_stride, copy_img_stride; int rc_skip, rc_eval, rc_gpu, rc_cat; uint32_t rc_slot, rc_inv; vka_dstate d; vka_tf_queue tf; } qstate;   // what a queue keeps between submissions (d: the draw state, vka_draw.c; rc_gpu .. rc_inv: Render conditions on the GPU)
 static qstate S;
@@ -135,6 +136,7 @@ __attribute__((visibility("default"))) void nxhost_skip_status(char *buf, size_t
 }
 void mtl_set_frame(uint64_t f) {
     g_frame = f; vka_ctl_frame(f);
+    vka_hotfix_frame_presented(f);
     { if (atomic_load_explicit(&vka_synclog_n, memory_order_relaxed) > 0) VLOG("sync frame %llu begins at %.2f ms", (unsigned long long)f, (now_ns() % 1000000000000ull) / 1e6); }
     skipwarn_frame(f); vka_tex_diag_frame();
     static uint64_t f0, d0, rp0, b0, ub0, s0, r0, o0, pc0, ch0;
@@ -153,7 +155,8 @@ void mtl_set_frame(uint64_t f) {
           rc_stats(pb, sizeof pb, n); if (pb[0]) VLOGQ(perf, "%s", pb);
           { void vka_drv_memo_stats(char *b, size_t n); vka_drv_memo_stats(pb, sizeof pb); if (pb[0]) VLOGQ(perf, "%s", pb); }
           vka_memu_stats(pb, sizeof pb); if (pb[0]) VLOGQ(perf, "%s", pb);
-          { void vka_memu_stop_stats(char *b, size_t n, double frames); vka_memu_stop_stats(pb, sizeof pb, n); if (pb[0]) VLOGQ(perf, "%s", pb); } }
+          { void vka_memu_stop_stats(char *b, size_t n, double frames); vka_memu_stop_stats(pb, sizeof pb, n); if (pb[0]) VLOGQ(perf, "%s", pb); }
+          vka_hotfix_stats_line(f); }
         { static uint64_t fc; if (f - fc >= 1800) { vka_disp_census(f); fc = f; } }   // (every 1,800 frames)
         vka_dobj_census(f);   // DM_VK_DISP_OBJ (its own interval)
         f0 = f; d0 = g_stat_draws; rp0 = vka_n_rp; b0 = vka_n_bar; ub0 = g_n_ub; s0 = g_n_sub; r0 = g_rec_ns; o0 = g_stat_ops; pc0 = g_n_pclear; ch0 = g_n_chunks;
@@ -260,6 +263,7 @@ static int oq_on(void) {
 static void oq_rec(uint32_t q, uint32_t end) {
     if (end) vk.vkCmdEndQuery(g_cb, OQ.pool, q);
     else vk.vkCmdBeginQuery(g_cb, OQ.pool, q, OQ.precise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+    if (!end) vka_hotfix_note_occl_query();
 }
 static void oq_close(void) { if (g_oq_open) { g_oq_open = 0; oq_rec((uint32_t)((g_oq_head - 1) % OQ_N), 1); vka_draw_run_break(); } }   // (an instanced run is not extended past the query)
 int vka_oq_counting(void) { return g_oq_count; }

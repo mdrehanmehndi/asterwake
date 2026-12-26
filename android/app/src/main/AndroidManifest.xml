@@ -49,6 +49,7 @@
         android:dataExtractionRules="@xml/backup_rules"
         android:hasFragileUserData="true">
         <!-- FSR 4.1 Lite on the NPU: Qualcomm's FastRPC library (a vendor public library) that the QNN stub loads; an app of Android 12+ sees it only when it says so -->
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
         <uses-native-library android:name="libcdsprpc.so" android:required="false" />
         <activity
             android:name=".NpuSetup"

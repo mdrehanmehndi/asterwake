@@ -3,6 +3,7 @@
 #if defined(__ANDROID__)
 #include "vka.h"
 #include "vka_hwm.h"
+#include "vka_hotfix.h"
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <stdio.h>
@@ -389,6 +390,7 @@ static int init_once(void) {
     VLOGQ(dev, "driver: %s (%s), driver ID %d, conformance %u.%u.%u.%u, driver version %#x; %s", pdr.driverName, pdr.driverInfo, pdr.driverID, pdr.conformanceVersion.major,
          pdr.conformanceVersion.minor, pdr.conformanceVersion.subminor, pdr.conformanceVersion.patch, V.props.driverVersion, vka_driver_tag() ? "custom (DM_VK_DRIVER)" : "the system's");
     V.driver_id = (int)pdr.driverID;
+    vka_hotfix_probe_caps(V.pd, vk.vkGetPhysicalDeviceFeatures2, vk.vkEnumerateDeviceExtensionProperties);
     // A sample count may use all 32 bits even though the draw reads at most one record.
     const char *oq_mode = getenv("TU_OQ_WFI");
     unsigned wait_mode = !oq_mode ? 0 : !strcmp(oq_mode, "2") ? 2 : !strcmp(oq_mode, "1") ? 1 : 0;

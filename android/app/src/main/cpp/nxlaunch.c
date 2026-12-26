@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/inotify.h>
+#include <sys/stat.h>
 #include <sys/prctl.h>
 #include <ucontext.h>
 #include <time.h>
@@ -78,15 +79,29 @@ void nxhost_fps_hold60_set(int on);   // hle_fpslock.c: a steps framework held a
 #pragma weak nxhost_ctrl_callback
 #pragma weak nxhost_ctrl_state
 #pragma weak nxhost_ctrl_button
+#pragma weak nativeVerifyHotfixAbi
+int nativeVerifyHotfixAbi(unsigned *out_magic, unsigned *out_major, unsigned *out_minor);
 
 // ---- Log: the host's stdout and stderr go straight into the log file (nothing is lost when the process dies), and a thread copies new lines to logcat ----
 // At the end of the file the thread sleeps until the file is written (inotify IN_MODIFY), not on a 20 ms timer: the timer woke it 50 times a second for the whole game,
 // though the host writes a few lines a second once a level runs (power: every wakeup of an idle core costs). Without inotify it falls back to the timer
 static int g_log_fd = -1;
+static int g_mirror_fd = -1;
 static char g_log_path[1024];
+#define HOTFIX_LOG_DIR "/storage/emulated/0/Download/asterwake_hotfix/logs"
+#define HOTFIX_LATEST_LOG HOTFIX_LOG_DIR "/latest.log"
 static void log_wait(int in) {
     if (in >= 0) { char ev[512]; if (read(in, ev, sizeof ev) > 0 || errno == EINTR) return; }   // blocks until a write (several events in one read)
     struct timespec ts = {0, 20000000}; nanosleep(&ts, NULL);
+}
+static void mirror_write(const char *buf, size_t n) {
+    if (g_mirror_fd < 0 || !n) return;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(g_mirror_fd, buf + off, n - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
 }
 static void *logcat_tail(void *p) {
     (void)p; prctl(PR_SET_NAME, "nxlog");
@@ -97,6 +112,7 @@ static void *logcat_tail(void *p) {
     for (;;) {
         ssize_t n = read(fd, buf + have, sizeof buf - 1 - have);
         if (n <= 0) { log_wait(in); continue; }   // (a write between the read and the wait leaves an event: the wait returns at once)
+        mirror_write(buf + have, (size_t)n);
         have += (size_t)n; buf[have] = 0;
         char *s = buf, *e;
         while ((e = memchr(s, '\n', have - (size_t)(s - buf)))) {
@@ -116,6 +132,9 @@ static int log_open(const char *path) {
     snprintf(g_log_path, sizeof g_log_path, "%s", path);
     g_log_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
     if (g_log_fd < 0) { __android_log_print(ANDROID_LOG_ERROR, TAG, "cannot open the log %s: %s", path, strerror(errno)); return -1; }
+    mkdir("/storage/emulated/0/Download/asterwake_hotfix", 0775);
+    mkdir(HOTFIX_LOG_DIR, 0775);
+    g_mirror_fd = open(HOTFIX_LATEST_LOG, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
     fflush(stdout); fflush(stderr);
     dup2(g_log_fd, 1); dup2(g_log_fd, 2);
     setvbuf(stdout, NULL, _IOLBF, 0); setvbuf(stderr, NULL, _IONBF, 0);
@@ -367,6 +386,15 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_start(JNIEnv *env, jclas
     if (nxhost_env_changed) nxhost_env_changed();   // the replay's cached switches read the environment again (some were read before it, with the window)
     char *wd = jstr(env, cwd); if (chdir(wd)) fprintf(stderr, "[nxlaunch] chdir %s: %s\n", wd, strerror(errno)); free(wd);
     host_args(env, args);
+    if (nativeVerifyHotfixAbi) {
+        unsigned magic = 0, maj = 0, min = 0;
+        nativeVerifyHotfixAbi(&magic, &maj, &min);
+        fprintf(stderr, "[nxlaunch] hotfix ABI: magic=0x%08x version=%u.%u\n", magic, maj, min);
+        if (magic != 0x41574846u || maj != 1u) {
+            fprintf(stderr, "[RED] [nxlaunch] hotfix ABI mismatch (expected 0x41574846 v1.x): refusing start\n");
+            return -4;
+        }
+    }
     fprintf(stderr, "[nxlaunch] hooks: window %s, input %s, lifecycle %s\n", nxhost_set_window ? "yes" : "not in this build", nxhost_input_key ? "yes" : "not in this build",
             nxhost_lifecycle ? "yes" : "not in this build");
     text_input_setup(env);
@@ -579,27 +607,45 @@ JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_rumbleRoute(JNIEnv *env,
 // fastest cores to itself, and the command encoder (vk-enc: 5-8 ms of work, the rest spinning for the next call, which only heats the core it is on) and the game's own
 // threads (named "0x<id> ...") go to the cores at 75 % of the top clock or more, so none of them runs on the small cores; without such cores they share the fastest. The clusters are the cores' top clocks (cpuinfo_max_freq). Android may reset a thread to all cores,
 // and each call places the ones not where they belong. Returns the number placed by this call ----
-static long cpu_max_khz(int c) {
-    char path[96]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+static long cpu_freq_khz(int c, const char *node) {
+    char path[96]; snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/%s", c, node);
     FILE *f = fopen(path, "r"); long v = 0; if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
     return v;
 }
+static long cpu_max_khz(int c) { return cpu_freq_khz(c, "cpuinfo_max_freq"); }
+static long cpu_scaling_max_khz(int c) { return cpu_freq_khz(c, "scaling_max_freq"); }
 JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_pinThreads(JNIEnv *env, jclass cls) {
     (void)env; (void)cls;
-    static cpu_set_t fast, mid; static int ready;
+    static cpu_set_t fast, mid, fast_fb; static int ready, top_cpu = -1, wide_active;
     if (!ready) {
         int n = (int)sysconf(_SC_NPROCESSORS_CONF); if (n > CPU_SETSIZE) n = CPU_SETSIZE;
         long top = 0;
-        for (int c = 0; c < n; c++) { long k = cpu_max_khz(c); if (k > top) top = k; }
+        for (int c = 0; c < n; c++) { long k = cpu_max_khz(c); if (k > top) { top = k; top_cpu = c; } }
         if (!top) return -1;   // no cpufreq: leave the scheduler alone
-        // Fast: the cores at the top clock. Middle: the others at 75 % of it or more (a mid cluster: 2.8 of 3.19 GHz on a Snapdragon 8 Gen 2, 3.53 of 4.32 on an
-        // 8 Elite), never the small cores (1.8 of 2.8 on an older big.LITTLE). Without a middle group the encoder and the game share the fast cores
-        CPU_ZERO(&fast); CPU_ZERO(&mid);
-        for (int c = 0; c < n; c++) { long k = cpu_max_khz(c); if (k == top) CPU_SET(c, &fast); else if (k * 4 >= top * 3) CPU_SET(c, &mid); }
+        // Fast: the cores at the top clock. Middle: the others at 75 % of it or more (SM8650 policy2/policy5: 2.96-3.15 of 3.30 GHz), never the small cores.
+        // Thermal fallback (fast_fb): widens prime core (e.g. cpu7) to include the fastest mid-cluster core (e.g. cpu2) whenever X4 scaling_max_freq < 1800 MHz.
+        CPU_ZERO(&fast); CPU_ZERO(&mid); CPU_ZERO(&fast_fb);
+        int fb_cpu = -1; long fb_khz = 0;
+        for (int c = 0; c < n; c++) {
+            long k = cpu_max_khz(c);
+            if (k == top) { CPU_SET(c, &fast); CPU_SET(c, &fast_fb); }
+            else if (k * 4 >= top * 3) { CPU_SET(c, &mid); if (k > fb_khz) { fb_khz = k; fb_cpu = c; } }
+        }
+        if (fb_cpu >= 0) CPU_SET(fb_cpu, &fast_fb);
         if (!CPU_COUNT(&mid)) mid = fast;
         ready = 1;
-        if (launch_log_on()) fprintf(stderr, "[nxlaunch] thread placement: the replay thread on %d core(s) at %ld MHz, the encoder and the game on %d%s\n",
-                CPU_COUNT(&fast), top / 1000, CPU_COUNT(&mid), CPU_EQUAL(&mid, &fast) ? " (the same: no middle cluster)" : "");
+        if (launch_log_on()) fprintf(stderr, "[nxlaunch] thread placement: the replay thread on %d core(s) at %ld MHz (thermal fallback +%d), the encoder and the game on %d%s\n",
+                CPU_COUNT(&fast), top / 1000, fb_cpu, CPU_COUNT(&mid), CPU_EQUAL(&mid, &fast) ? " (the same: no middle cluster)" : "");
+    }
+    int use_wide = 0;
+    if (top_cpu >= 0) {
+        long smax = cpu_scaling_max_khz(top_cpu);
+        use_wide = (smax > 0 && smax < 1800000);
+        if (use_wide != wide_active) {
+            wide_active = use_wide;
+            fprintf(stderr, "[nxlaunch] thread placement: prime cpu%d scaling_max_freq=%ld MHz (%s)\n",
+                    top_cpu, smax / 1000, use_wide ? "thermal fallback wide fast mask" : "restored prime fast mask");
+        }
     }
     DIR *d = opendir("/proc/self/task"); if (!d) return 0;
     int placed = 0; struct dirent *e;
@@ -613,7 +659,7 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_pinThreads(JNIEnv *env, 
         if (!g) continue;   // not a placed thread; looked at again next time (a thread may be renamed after it starts)
         // Checked every call, not once: the replay thread starts under the name of the game thread that made it, and Android resets every thread to all cores
         // when it moves the app between foreground and background
-        const cpu_set_t *to = g == 1 ? &fast : &mid; cpu_set_t cur;
+        const cpu_set_t *to = g == 1 ? (use_wide ? &fast_fb : &fast) : &mid; cpu_set_t cur;
         if (!sched_getaffinity(tid, sizeof cur, &cur) && CPU_EQUAL(&cur, to)) continue;
         if (!sched_setaffinity(tid, sizeof *to, to)) placed++;   // fails while a core is parked (core control at low load): the next call places it
     }

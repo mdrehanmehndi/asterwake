@@ -6,6 +6,7 @@
     nxhost_*;
     nxhost_set_window;
     nxhost_vk_selftest;
+    nativeVerifyHotfixAbi;
     JNI_OnLoad;
     Java_*;
   local:

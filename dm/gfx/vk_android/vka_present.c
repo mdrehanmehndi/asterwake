@@ -818,8 +818,9 @@ static void frame_rate(double period) {
     if (fps == g_fps_set) return;
     static int (*set_rate)(ANativeWindow *, float, int8_t); static int looked;   // libnativewindow (API 30), not linked: -landroid does not carry it
     if (!looked) { looked = 1; void *h = dlopen("libnativewindow.so", RTLD_NOW); if (h) set_rate = (int (*)(ANativeWindow *, float, int8_t))dlsym(h, "ANativeWindow_setFrameRate"); }
-    int r = set_rate ? set_rate(g_win, (float)fps, ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE) : -1;
-    VLOGQ(present, "window frame rate %d fps%s", fps, r ? " (not taken)" : "");
+    int compat = fps == 30 ? 0 /* ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_DEFAULT: exact 2x 60 Hz pacing */ : ANATIVEWINDOW_FRAME_RATE_COMPATIBILITY_FIXED_SOURCE;
+    int r = set_rate ? set_rate(g_win, (float)fps, (int8_t)compat) : -1;
+    VLOGQ(present, "window frame rate %d fps (compat %d)%s", fps, compat, r ? " (not taken)" : "");
     g_fps_set = fps; g_refresh_n = 1;   // the panel may switch within a few frames
 }
 void vka_present_rates(int *fps, double *hz) { if (fps) *fps = g_fps_set; if (hz) *hz = g_refresh_ns ? 1e9 / (double)g_refresh_ns : 0; }   // the pace line (vka_perf.c)

@@ -24,8 +24,7 @@ final class Native {
         if (profile == null) throw new IllegalStateException(Profile.missing(titleId, null));
         host = profile.generated ? "generic" : titleId;
         try {
-            System.loadLibrary("nxhost_" + host);
-            System.loadLibrary("nxlaunch_" + host);
+            HotfixLoader.loadHost(host);
         } catch (UnsatisfiedLinkError e) {
             throw new IllegalStateException("The host of " + titleId + " cannot be loaded: " + e.getMessage());
         }

@@ -1,0 +1,299 @@
+name: Build Asterwake OoT Android (Dual-Mode)
+
+on:
+  push:
+    branches: [feat/oot-pad2-30fps]
+    paths:
+      - 'android/**'
+      - 'dm/gfx/vk_android/**'
+      - 'dm/host/**'
+      - 'dm/games/0400486024DEC000/**'
+      - '.github/workflows/build-oot-android.yml'
+  workflow_dispatch:
+    inputs:
+      build_full_apk:
+        description: 'Build full Bootstrap APK (true) or hotfix-only runtime .so (false)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oot-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GAME_ID: 0400486024DEC000
+  NDK_VERSION: 28.2.13676358
+  CMAKE_VERSION: 3.22.1
+  API_LEVEL: 33
+
+jobs:
+  detect-mode:
+    runs-on: ubuntu-latest
+    outputs:
+      full_apk: ${{ steps.mode.outputs.full_apk }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: mode
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "full_apk=${{ inputs.build_full_apk }}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BEFORE="${{ github.event.before }}"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+            echo "full_apk=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$BEFORE" HEAD)
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -qE '^(android/|\.github/workflows/build-oot-android\.yml$)'; then
+            echo "full_apk=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "full_apk=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-full-apk:
+    needs: detect-mode
+    if: needs.detect-mode.outputs.full_apk == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zsh ninja-build perl curl xz-utils unzip cmake
+
+      - name: Setup Rust for aarch64-linux-android
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add aarch64-linux-android
+
+      - name: Setup Android SDK, NDK, and CMake
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;${{ env.NDK_VERSION }} cmake;${{ env.CMAKE_VERSION }}'
+
+      - name: Set Android env vars
+        run: |
+          NDK="$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          echo "LLVM_BIN=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+
+      - name: Cache on-device packer stage
+        id: stage-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ondevice-work/stage
+          key: ondevice-stage-${{ env.NDK_VERSION }}-${{ hashFiles('android/ondevice/build.sh', 'dm/gfx/tools/dmsh_xlate_android/**', 'dm/gfx/tools/dmsh_chain.lock', 'dm/third_party/zstd-zbic/**') }}
+
+      - name: Build on-device packer stage
+        if: steps.stage-cache.outputs.cache-hit != 'true'
+        run: |
+          zsh android/ondevice/build.sh "${{ runner.temp }}/ondevice-work" all
+
+      - name: Build Bootstrap APK (-PnxApp=opt -PnxGames=0400486024DEC000)
+        run: |
+          cd android/app
+          chmod +x gradlew
+          ./gradlew --no-daemon \
+            -PnxApp=opt \
+            -PnxGames=${{ env.GAME_ID }} \
+            -PnxPackStage="${{ runner.temp }}/ondevice-work/stage" \
+            -PnxVersion=1.3.4-oot-boot1 \
+            -PnxVersionCode=609 \
+            apk
+
+      - name: Verify 16 KB PT_LOAD alignment and nativeVerifyHotfixAbi & package artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p out-apk out-hotfix
+          APK=$(ls android/app/out/*.apk | head -n 1)
+          cp "$APK" out-apk/
+          APK_OUT="out-apk/$(basename "$APK")"
+          sha256sum "$APK_OUT" > "${APK_OUT}.sha256"
+
+          SO_SRC=$(find android/app/build -name "libnxhost_${{ env.GAME_ID }}.so" -path "*merged_native_libs/release*" | head -n 1)
+          [ -n "$SO_SRC" ] || SO_SRC=$(find android/app/build -name "libnxhost_${{ env.GAME_ID }}.so" | head -n 1)
+          echo "Verifying $SO_SRC"
+          SO_OUT="out-hotfix/libnxhost_${{ env.GAME_ID }}.so"
+          cp "$SO_SRC" "$SO_OUT"
+          "$LLVM_BIN/llvm-strip" --strip-debug "$SO_OUT"
+
+          # Verify ELF64 AArch64 + 16 KB PT_LOAD alignment
+          "$LLVM_BIN/llvm-readelf" -lW "$SO_OUT" | python3 -c '
+          import sys
+          found = 0
+          for line in sys.stdin:
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  align = int(parts[-1], 16)
+                  if align < 16384 or (align % 16384) != 0:
+                      sys.exit(f"ERROR: PT_LOAD not 16 KB aligned: {line.strip()}")
+                  found += 1
+          if not found:
+              sys.exit("FAILED: no PT_LOAD segments found")
+          print(f"OK: {found} PT_LOAD segments are >= 16 KB aligned")
+          '
+
+          # Verify exported nativeVerifyHotfixAbi symbol
+          "$LLVM_BIN/llvm-readelf" --dyn-syms -W "$SO_OUT" | grep -E "FUNC\s+GLOBAL\s+DEFAULT.*nativeVerifyHotfixAbi" || {
+            echo "ERROR: missing exported nativeVerifyHotfixAbi"; exit 1;
+          }
+
+          SHA=$(sha256sum "$SO_OUT" | awk '{print $1}')
+          SIZE=$(stat -c%s "$SO_OUT")
+          COMMIT=$(git rev-parse --short HEAD)
+          cat > out-hotfix/manifest.json <<EOF
+          {
+            "library": "libnxhost_${{ env.GAME_ID }}.so",
+            "titleId": "${{ env.GAME_ID }}",
+            "abiMagic": "0x41574846",
+            "abiMajor": 1,
+            "abiMinor": 0,
+            "pageAlign": 16384,
+            "commit": "${COMMIT}",
+            "sizeBytes": ${SIZE},
+            "sha256": "${SHA}"
+          }
+          EOF
+          cat out-hotfix/manifest.json
+          ls -lh out-apk out-hotfix
+
+      - name: Upload Asterwake-OoT-bootstrap-apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: Asterwake-OoT-bootstrap-apk
+          path: out-apk/
+          retention-days: 30
+
+      - name: Upload Asterwake-OoT-hotfix-so
+        uses: actions/upload-artifact@v4
+        with:
+          name: Asterwake-OoT-hotfix-so
+          path: out-hotfix/
+          retention-days: 30
+
+  build-hotfix-so:
+    needs: detect-mode
+    if: needs.detect-mode.outputs.full_apk == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Install ninja
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build
+
+      - name: Setup Rust for aarch64-linux-android
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add aarch64-linux-android
+
+      - name: Setup Android SDK, NDK, and CMake
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;${{ env.NDK_VERSION }} cmake;${{ env.CMAKE_VERSION }}'
+
+      - name: Build arm64-v8a runtime .so only (nxhost_0400486024DEC000)
+        run: |
+          set -euo pipefail
+          NDK="$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
+          CMAKE="$ANDROID_HOME/cmake/${{ env.CMAKE_VERSION }}/bin/cmake"
+          LLVM_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$CMAKE" -S android/app/src/main/cpp -B build-so -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-${{ env.API_LEVEL }} \
+            -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
+            -DNX_GAMES=${{ env.GAME_ID }} \
+            -DNX_LSFG=ON \
+            -DCMAKE_BUILD_TYPE=Release
+          "$CMAKE" --build build-so --target nxhost_${{ env.GAME_ID }} -j"$(nproc)"
+
+          mkdir -p out-hotfix
+          SO_SRC=$(find build-so -name "libnxhost_${{ env.GAME_ID }}.so" | head -n 1)
+          SO_OUT="out-hotfix/libnxhost_${{ env.GAME_ID }}.so"
+          cp "$SO_SRC" "$SO_OUT"
+          "$LLVM_BIN/llvm-strip" --strip-debug "$SO_OUT"
+
+          "$LLVM_BIN/llvm-readelf" -lW "$SO_OUT" | python3 -c '
+          import sys
+          found = 0
+          for line in sys.stdin:
+              parts = line.split()
+              if parts and parts[0] == "LOAD":
+                  align = int(parts[-1], 16)
+                  if align < 16384 or (align % 16384) != 0:
+                      sys.exit(f"ERROR: PT_LOAD not 16 KB aligned: {line.strip()}")
+                  found += 1
+          if not found:
+              sys.exit("FAILED: no PT_LOAD segments found")
+          print(f"OK: {found} PT_LOAD segments are >= 16 KB aligned")
+          '
+
+          "$LLVM_BIN/llvm-readelf" --dyn-syms -W "$SO_OUT" | grep -E "FUNC\s+GLOBAL\s+DEFAULT.*nativeVerifyHotfixAbi" || {
+            echo "ERROR: missing exported nativeVerifyHotfixAbi"; exit 1;
+          }
+
+          SHA=$(sha256sum "$SO_OUT" | awk '{print $1}')
+          SIZE=$(stat -c%s "$SO_OUT")
+          COMMIT=$(git rev-parse --short HEAD)
+          cat > out-hotfix/manifest.json <<EOF
+          {
+            "library": "libnxhost_${{ env.GAME_ID }}.so",
+            "titleId": "${{ env.GAME_ID }}",
+            "abiMagic": "0x41574846",
+            "abiMajor": 1,
+            "abiMinor": 0,
+            "pageAlign": 16384,
+            "commit": "${COMMIT}",
+            "sizeBytes": ${SIZE},
+            "sha256": "${SHA}"
+          }
+          EOF
+          cat out-hotfix/manifest.json
+          ls -lh out-hotfix
+
+      - name: Upload Asterwake-OoT-hotfix-so
+        uses: actions/upload-artifact@v4
+        with:
+          name: Asterwake-OoT-hotfix-so
+          path: out-hotfix/
+          retention-days: 30

@@ -273,8 +273,8 @@ android {
     ndkVersion '28.2.13676358'
 
     defaultConfig {
-        applicationId nxLive ? 'dev.asterwake.android' : nxPlay ? 'dev.nxnative.android.play' : nxApp ? "dev.nxnative.android.$nxApp" : 'dev.nxnative.android'
-        resValue 'string', 'app_name', nxLive ? 'Asterwake' : nxPlay ? 'Asterwake play' : nxApp ? nxLabel : 'Asterwake test'
+        applicationId nxLive ? 'dev.asterwake.android' : nxPlay ? 'dev.nxnative.android.play' : nxApp == 'opt' ? 'dev.asterwake.android.opt' : nxApp ? "dev.nxnative.android.$nxApp" : 'dev.asterwake.android.opt'
+        resValue 'string', 'app_name', nxLive ? 'Asterwake' : nxPlay ? 'Asterwake play' : nxApp == 'opt' ? 'Asterwake OoT' : nxApp ? nxLabel : 'Asterwake OoT'
         minSdk nxMinSdk
         targetSdk 35
         versionCode nxVersionCode
