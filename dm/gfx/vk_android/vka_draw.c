@@ -2381,7 +2381,7 @@ static uint32_t *read_indices(uint64_t addr, int itype, uint32_t count) {
 // The dynamic state the command buffer holds: each draw sets only what changed (the draw path set some 25 states a draw). Valid from the first draw of a submission until
 // something else binds a graphics pipeline with static state (the masked stencil clear: vka_dyn_invalidate) or the submission ends; every graphics pipeline of the draws has
 // the same dynamic states (vka_pso.c), so binding one keeps them, except a mesh pipeline, which has no topology or primitive restart (vka_draw resets DY.topo / DY.pr after one)
-static struct { int valid; VkPipeline pipe; VkViewport vp; VkRect2D sc; uint32_t cull, ff, topo, dt, dw, dc, dbt, stt, dbe, rd, pr, sop[8], smask[6]; float db[3], bc[4], dbb[2]; } DY;
+static struct { int valid; VkPipeline pipe; VkViewport vp; VkRect2D sc; uint32_t cull, ff, topo, dt, dw, dc, dbt, stt, dbe, rd, pr, vsr, sop[8], smask[6]; float db[3], bc[4], dbb[2]; } DY;
 #define DY_SET(f, val, call) do { if (!DY.valid || !g_dyn_filter || memcmp(&DY.f, &(val), sizeof DY.f)) { memcpy(&DY.f, &(val), sizeof DY.f); call; } } while (0)
 #define DY_SET1(f, val, call) do { uint32_t v_ = (val); if (!DY.valid || !g_dyn_filter || DY.f != v_) { DY.f = v_; call; } } while (0)
 // The index buffer the command buffer holds: bound again only when it changes (DM_VK_VB_FILTER), forgotten with the dynamic state
@@ -3537,6 +3537,25 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     if (indexed_capture) restart = 0;
     if (restart) { uint32_t all = di->itype == 0 ? 0xff : di->itype == 1 ? 0xffff : 0xffffffffu; if (d->restart.index != all) VRED_ONCE("primitive restart index %#x is not the all-ones index Vulkan restarts at", d->restart.index); }
     if (!mesh) DY_SET1(pr, (uint32_t)(restart), vk.vkCmdSetPrimitiveRestartEnable(g_cb, DY.pr));
+    if (V.fsr_pipe) {
+        int vm = VKA_ENV("DM_VK_VRS", 0);
+        VkExtent2D sr = {1, 1};
+        if (vm > 0 && fs && R.ncolor >= 1) {
+            uint64_t fk = fs->key;
+            // OoT ground-mist / volumetric-fog ray-march shaders (GPUPROF #278: 1.136 ms @ 640x360).
+            if (fk == 0x5ad65c0eefd09c7full || fk == 0x04574e4e5bcc2948ull) {
+                sr = (VkExtent2D){2, 2};
+            } else if (vm >= 2 && hd && R.full_w == 1280 && R.full_h == 720 &&
+                       !(fs->e && (fs->e->flags & DMSH_VK_F_ALPHA_TEST)) &&
+                       !(d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS)) {
+                // Main 1280x720 depth-tested opaque/color pass (GPUPROF #314: 6.45 ms); HUD (no depth) & shadows (no color) stay 1x1.
+                sr = vm >= 3 ? (VkExtent2D){2, 2} : (VkExtent2D){2, 1};
+            }
+        }
+        static const VkFragmentShadingRateCombinerOpKHR ops[2] = {
+            VK_FRAGMENT_SHADING_RATE_COMBINE_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINE_OP_KEEP_KHR};
+        DY_SET1(vsr, (sr.width << 4) | sr.height, vk.vkCmdSetFragmentShadingRateKHR(g_cb, &sr, ops));
+    }
     DY.valid = 1;
     if (g_rtl_pass && rtl_room()) {   // DM_VK_RT_LOG: the draw's state
         char cm[200]; size_t cn = 0;

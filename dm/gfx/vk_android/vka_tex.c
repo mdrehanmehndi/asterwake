@@ -3075,9 +3075,9 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
                 in.saver_budget = target_budget;
                 g_img_saver.budget = target_budget;
             }
-            uint64_t swap_cap_mib = swap_mib >= 400 ? 1400 : (1800 - ((swap_mib - 200) * 400) / 200);
+            uint64_t swap_cap_mib = swap_mib >= 1200 ? 900 : swap_mib >= 800 ? 1100 : swap_mib >= 400 ? 1300 : (1800 - ((swap_mib - 200) * 500) / 200);
             uint64_t swap_cap = swap_cap_mib * VKTL_MIB;
-            int want_keep = swap_mib > 800 ? 120 : swap_mib > 400 ? VKTL_SAVER_KEEP_FRAMES : 600;
+            int want_keep = swap_mib >= 1200 ? 60 : swap_mib >= 600 ? 120 : swap_mib >= 300 ? 300 : 600;
             if (want_keep != frames) {
                 frames = want_keep;
                 in.recent_bytes = img_used_bytes(cur_frame, (uint64_t)frames);

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Summarize an Asterwake OoT Android log (or compare baseline vs. candidate)."""
+"""Summarize one or more Asterwake OoT Android logs (table or markdown row)."""
 from __future__ import annotations
 
 import argparse
 import re
+import statistics
 import sys
 from pathlib import Path
 
@@ -22,6 +23,7 @@ def parse_log(path: Path) -> dict:
         "caps": None,
         "gmem_hits": 0,
         "gmem_errs": 0,
+        "rawload": [],
         "pace_3d": [],
         "timing_3d": [],
         "major_faults": [],
@@ -35,6 +37,7 @@ def parse_log(path: Path) -> dict:
         "adpf_mode": None,
         "probe_last": None,
         "crash": None,
+        "hang": None,
         "stopped": None,
     }
 
@@ -44,6 +47,7 @@ def parse_log(path: Path) -> dict:
     re_caps = re.compile(r"\[probe0\] caps: (.+)")
     re_gmem_hit = re.compile(r"raw global memory replay: vertex shader .* \((\d+) site")
     re_gmem_err = re.compile(r"raw global memory replay failed")
+    re_rawload = re.compile(r"raw loads: (\d+) modules' wide helper calls \((\d+) calls\) (.+?) \(DM_VK_RAWLOAD=(\d+)\)")
     re_pace = re.compile(
         r"pace up to frame (\d+) \(([0-9.]+) s\): .*?; ([0-9.]+) fps; "
         r"GPU busy p50/p90 ([0-9.]+)/([0-9.]+) ms, "
@@ -92,10 +96,12 @@ def parse_log(path: Path) -> dict:
             d["rollback"] = m.group(0)
         if m := re_caps.search(ln):
             d["caps"] = m.group(1)
-        if m := re_gmem_hit.search(ln):
+        if re_gmem_hit.search(ln):
             d["gmem_hits"] += 1
         if re_gmem_err.search(ln):
             d["gmem_errs"] += 1
+        if m := re_rawload.search(ln):
+            d["rawload"].append(f"{m.group(1)}m/{m.group(2)}c {m.group(3)}")
         if "ADPF graphics pipeline session" in ln and "EBUSY" in ln:
             d["adpf_ebusy"] += 1
         if "ADPF session" in ln:
@@ -185,6 +191,8 @@ def parse_log(path: Path) -> dict:
                 d["ndsr_mode"] = ln.split("NDSR upscaler: ", 1)[1].split(" from network", 1)[0].strip()
         if "NDSR SGSR 2 (" in ln:
             d["ndsr_mode"] = ln.split("NDSR ", 1)[1].strip()
+        if "GPU hang: a command buffer slot wait returned -4" in ln or "received GPU hang: graceful exit" in ln:
+            d["hang"] = ln
         if "SIGSEGV" in ln or "SIGABRT" in ln or "Fatal signal" in ln:
             d["crash"] = ln
         if "[nxlaunch] stopped" in ln:
@@ -199,7 +207,7 @@ def avg(xs: list[float]) -> float | None:
 
 def fmt_summary(d: dict) -> dict[str, str]:
     pace = d["pace_3d"]
-    # Use steady-state windows (drop the first loading window if >=3 windows exist).
+    # Drop loading window if >= 3 windows exist.
     steady = pace[1:] if len(pace) >= 3 else pace
     rc = d["rc_3d"]
     rc_last = rc[-1] if rc else None
@@ -216,8 +224,9 @@ def fmt_summary(d: dict) -> dict[str, str]:
         hf = f"bundled ({d['build_commit']})"
 
     if steady:
+        fps_vals = [x["fps"] for x in steady]
+        fps_s = f"{avg(fps_vals):.1f} / {statistics.median(fps_vals):.1f} / {min(fps_vals):.1f} fps (avg/p50/min, n={len(fps_vals)})"
         gpu_s = f"{avg([x['gpu_p50'] for x in steady]):.1f} / {avg([x['gpu_p90'] for x in steady]):.1f} ms"
-        fps_s = f"{avg([x['fps'] for x in steady]):.1f} fps"
         draws_s = f"{avg([x['draws'] for x in steady]):.0f}"
         rec_s = f"{avg([x['rec_ms'] for x in steady]):.1f} ms (CPU {avg([x['rec_cpu'] for x in steady]):.1f})"
         last_p = steady[-1]
@@ -241,7 +250,7 @@ def fmt_summary(d: dict) -> dict[str, str]:
         ev_n = max(x["evict_n"] for x in ram)
         ev_mb = max(x["evict_mb"] for x in ram)
         last_cap = ram[-1]["cap"]
-        ram_s = f"peak GPU={pk_gpu:.0f} MiB, peak swap={pk_swap:.0f} MiB, evicted={ev_n} ({ev_mb:.1f} MiB), last cap={last_cap:.0f} MiB"
+        ram_s = f"peak GPU={pk_gpu:.0f} MiB, peak swap={pk_swap:.0f} MiB, evicted={ev_n} ({ev_mb:.1f} MiB), cap={last_cap:.0f} MiB"
     else:
         ram_s = "n/a"
 
@@ -251,16 +260,13 @@ def fmt_summary(d: dict) -> dict[str, str]:
     caps_s = d["caps"] if d["caps"] else "MISSING"
     pl = d["probe_last"]
     if pl and pl.get("gmem_vs") is not None:
-        gmem_s = f"vs={pl['gmem_vs']} sites={pl['gmem_sites']} (log hits={d['gmem_hits']}, errs={d['gmem_errs']})"
+        gmem_s = f"vs={pl['gmem_vs']} sites={pl['gmem_sites']} (log={d['gmem_hits']}, errs={d['gmem_errs']})"
     else:
         gmem_s = f"hits={d['gmem_hits']}, errs={d['gmem_errs']}"
-    if pl and pl.get("sgsr2_evals") is not None:
-        sgsr2_s = f"evals={pl['sgsr2_evals']} depth={pl['sgsr2_depth']} resets={pl['sgsr2_resets']}"
-    else:
-        sgsr2_s = "n/a"
+    rawload_s = d["rawload"][-1] if d["rawload"] else "0/off"
     if d["timing_3d"]:
         tlast = d["timing_3d"][-1]
-        frame_s = f"{tlast['p50']:.1f} / {tlast['p95']:.1f} ms (max {tlast['max']:.0f}, f={tlast['frame']})"
+        frame_s = f"{tlast['p50']:.1f} / {tlast['p95']:.1f} / {tlast['max']:.0f} ms (f={tlast['frame']})"
     else:
         frame_s = "n/a"
     if d["major_faults"]:
@@ -268,11 +274,12 @@ def fmt_summary(d: dict) -> dict[str, str]:
         mf_s = f"n={len(mf)} mean={avg([float(x) for x in mf]):.0f} max={max(mf)}"
     else:
         mf_s = "0"
-    probe_s = (
-        f"f={pl['frame']} ndsr={pl['ndsr_hits']} occl={pl['occl_queries']}"
-        if pl
-        else "n/a"
-    )
+    if d["hang"]:
+        status_s = "GPU HANG"
+    elif d["crash"]:
+        status_s = f"CRASH: {d['crash'][:60]}"
+    else:
+        status_s = "OK"
 
     return {
         "File": Path(d["path"]).name,
@@ -280,22 +287,20 @@ def fmt_summary(d: dict) -> dict[str, str]:
         "Build Commit": d["build_commit"] or "n/a",
         "[probe0] caps": caps_s,
         "NDSR mode": d["ndsr_mode"] or "n/a",
-        "Kokiri 3D FPS (steady)": fps_s,
+        "FPS avg/p50/min": fps_s,
         "GPU busy p50/p90": gpu_s,
-        "Whole frame p50/p95": frame_s,
+        "Whole frame p50/p95/max": frame_s,
         "Replay rec / CPU": rec_s,
         "Draws / frame": draws_s,
         "render_pass_splits (300f)": splits_s,
         "render conditions": rc_s,
+        "RAWLOAD": rawload_s,
         "GMEM replay VS": gmem_s,
-        "SGSR 2 counters": sgsr2_s,
         "RAM saver": ram_s,
         "Major faults (longframe)": mf_s,
-        "Swap clamp": d["swap_clamped"] or "not triggered",
         "ADPF": adpf_s,
         "Thermal / CPU MHz": therm_s,
-        "Last [probe0]": probe_s,
-        "Crash": d["crash"] or "none",
+        "Hang / Crash": status_s,
     }
 
 

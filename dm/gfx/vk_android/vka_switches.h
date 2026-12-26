@@ -318,9 +318,12 @@
     X(DM_VK_NANSCAN_SERIAL,      VKS_AT_USE, restart, nan, "", 0, "=<serial>: with DM_VK_NANSCAN=2, split only passes into the image of that texture serial (default any)") \
     X(DM_VK_NANSCAN_STEP,        VKS_AT_USE, restart, nan, "", 0, "=<n>: with DM_VK_NANSCAN=2, the pass is ended and scanned after every n draws") \
     X(DM_VK_NDSR,                4, live, present, "", 0, "NDSR replacement: 0 network, 1 stretch, 2 FSR 1, 3 SGSR 2 temporal, 4 SGSR 1, 5 FSR 4.1 Lite") \
+    X(DM_VK_NDSR_CAM_OFF,        0, live, present, "", 0, "=<bytes>: offset inside 0x3500 camera UBO candidate for SGSR 2 cut detection") \
+    X(DM_VK_NDSR_CUT_THRESH,     20, live, present, "", 0, "=<float>: max matrix element delta to trigger SGSR 2 history reset") \
     X(DM_VK_NDSR_INPUT,          VKS_AT_USE, live, present, "", 0, "linear / sqrt: what the NDSR network's input holds when DM_VK_NDSR replaces it; sqrt squares the result") \
-    X(DM_VK_NDSR_JITTER,         0, live, present, "", 0, "=<n>: Halton(2,3) jitter phase count (e.g. 16) for NDSR SGSR 2 temporal upscaling (DM_VK_NDSR=3)") \
+    X(DM_VK_NDSR_JITTER,         16, live, present, "", 0, "=<n>: Halton(2,3) jitter phase count (e.g. 16) for NDSR SGSR 2 temporal upscaling (DM_VK_NDSR=3)") \
     X(DM_VK_NDSR_SHARP,          0.25, live, present, "", 0, "=<stops>: how much FSR sharpens after scaling up in place of the neural upscaler: 0 the most, each stop...") \
+    X(DM_VK_NDSR_SQ_GSR2,        1, live, present, "", 0, "1: pass sqrt(colour) NDSR input directly into SGSR 2 (0 falls back to SGSR 1)") \
     X(DM_VK_OBJCOUNT,            1, restart, mem, "", 0, "0: no Vulkan objects live (made in all): line beside the memory maps line: the replay's live images, image...") \
     X(DM_VK_OCCLUSION,           1, restart, sync, "", 0, "0: samples-passed reports are not counted with Vulkan occlusion queries: every one writes 1, as before...") \
     X(DM_VK_ONE_LANE,            VKS_AT_USE, restart, shader, "", 0, "=1: runs the profile's subgroup_one_lane shaders' subgroup operations as one-invocation subgroups on any...") \
@@ -523,6 +526,8 @@
     X(DM_VK_UB_PEEK,             VKS_AT_USE, restart, draw, "", 0, "=<hex key>[,…]: logs the uniform buffers (constant buffers) those shaders' draws and dispatches bind from...") \
     X(DM_VK_UB_PEEK_AT,          VKS_AT_USE, live, draw, "", 0, "=<word>[,<word>…]: with DM_VK_UB_PEEK, the first of the 16 words each line shows (default 0); a list (at most...") \
     X(DM_VK_UB_SHADOWS,          0, restart, draw, "", 0, "Reuse up to eight uniform buffer shadows until their contents change.") \
+    X(DM_VK_VRS,                 0, live, draw, "", 0, "0 off; 1=2x2 on ground-mist ray-march; 2=mist 2x2 + main 1280x720 opaque 2x1; 3=mist 2x2 + main 1280x720 opaque 2x2 (HUD/shadows stay 1x1)") \
+    X(DM_VK_VRS_EXT,             1, restart, dev, "", 0, "0: do not enable VK_KHR_fragment_shading_rate") \
     X(DM_VK_UNPLACE_ASYNC,        0, restart, mem, "", 0, "1: the give-back worker waits for the GPU fence, then returns detached heap/alias pool pages to anonymous memory; also puts the exported alias ahead of a driver's placed maps when it works (vka_dev.c)") \
     X(DM_VK_UNPLACE_REMAP,       0, live, mem, "", 0, "1: giving back a memory pool maps its Vulkan memory again where the driver likes before moving the anonymous...") \
     X(DM_VK_UNPLACE_SPARSE,      0, live, mem, "", 0, "Copy back only populated pages when returning pool memory.") \
