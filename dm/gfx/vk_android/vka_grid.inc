@@ -3,12 +3,21 @@
 int vka_grid_enabled;
 _Thread_local struct grid_tag vka_grid_tag;
 #define GU(x) ((unsigned long long)(x))
+int vka_grid_log_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_VK_GRID_LOG"), *t = getenv("DM_VK_GRID_TRACE");
+        v = (e && atoi(e) > 0) || (t && atoi(t) >= 3);
+    }
+    return v;
+}
 static _Atomic unsigned grid_lines[4], grid_producer_miss;
 static int grid_line(unsigned k) {
+    if (!vka_grid_log_on()) return 0;
     return atomic_fetch_add_explicit(grid_lines+k,1,memory_order_relaxed) < (k==0 ? 1800u : 900u);
 }
 static void grid_frame(void) {
-    if (!vka_grid_enabled || vka_frame()%300) return;
+    if (!vka_grid_enabled || !vka_grid_log_on() || vka_frame()%300) return;
     static uint64_t start, previous;
     uint64_t now = now_ns();
     if (!start) start = now;
@@ -91,7 +100,7 @@ static void grid_done(void *arg) {
         if (!i) h0=h;
         hash=(hash^h)*0x100000001b3ull;
     }
-    VLOG("grid f=%llu %s id=%llu mem=%#llx fmt=%#x w=%u lv=%u+%u layer=%u gpu=%u shader=%016llx tid=%d binding=%u stage=%d nz=%#x top=%016llx hash=%016llx fence=%llu gen=%llu stamp=%llu dirty=%d",
+    if (vka_grid_log_on()) VLOG("grid f=%llu %s id=%llu mem=%#llx fmt=%#x w=%u lv=%u+%u layer=%u gpu=%u shader=%016llx tid=%d binding=%u stage=%d nz=%#x top=%016llx hash=%016llx fence=%llu gen=%llu stamp=%llu dirty=%d",
          GU(j->frame),j->paint?"producer":"bound",GU(j->serial),GU(j->mem),j->fmt,j->w,j->first,j->n,j->layer,j->gpu,
          GU(j->tag.key),j->tag.tid,j->tag.binding,j->tag.stage,nz,GU(h0),GU(hash),GU(j->fence),GU(j->gen),GU(j->stamp),j->dirty);
     if (j->storage_bytes) {
@@ -114,7 +123,7 @@ static void grid_done(void *arg) {
             if (!i) top=h;
             packed=(packed^h)*0x100000001b3ull;
         }
-        VLOG("grid f=%llu writeback id=%llu fence=%llu checks=%u hit=%u match=%d top=%016llx hash=%016llx",
+        if (vka_grid_log_on()) VLOG("grid f=%llu writeback id=%llu fence=%llu checks=%u hit=%u match=%d top=%016llx hash=%016llx",
              GU(j->frame),GU(j->serial),GU(j->fence),j->checks,!!hit,valid?(packed==hash):-1,GU(top),GU(packed));
     }
     atomic_store_explicit(&j->busy,0,memory_order_release);

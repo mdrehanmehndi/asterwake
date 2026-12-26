@@ -994,7 +994,10 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     // A 3D texture is drawn into slice by slice (NVN render target views of its slices, or all of them layered): 2D / 2D-array views of slices need this (Vulkan 1.1 maintenance1)
     if (is3d && (u & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) fl |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     // Zero-shared images (below): a large GPU-content image the caller makes (g_zwant: vka_tex_get, its content ST_ZERO) is made to alias the zeroed memory of its create info
-    int zs = g_zwant && VKA_ENV("DM_VK_ZSHARE", 1) && vkz_candidate(t->L.size, (uint64_t)(VKA_ENVF("DM_VK_ZSHARE_MB", 4.0) * 1048576.0),
+    // Bypass zero-shared allocation for OoT's dynamic 0x34 (D32_SFLOAT) shadow targets that resize by a few pixels per frame (1020..1280 square).
+    // ZSHARE keys on exact (w, h), causing a fresh wasted allocation + second dedicated alloc on every resize; spare pooling reuses them cleanly.
+    int dyn_shadow = d->format == 0x34 && (d->flags & 0x8) && im->w == im->h && im->w >= 1020 && im->w <= 1280 && im->levels == 1 && im->layers == 1;
+    int zs = g_zwant && !dyn_shadow && VKA_ENV("DM_VK_ZSHARE", 1) && vkz_candidate(t->L.size, (uint64_t)(VKA_ENVF("DM_VK_ZSHARE_MB", 4.0) * 1048576.0),
                                                                     vkz_max(f->kind >= 3, V.driver_id == VK_DRIVER_ID_MESA_TURNIP, (int64_t)VKA_ENVF("DM_VK_ZSHARE_MAX_MB", -1.0)), res, im->samples, is3d, compressed(f),
                                                                     (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY)) != 0);
     if (zs) fl |= VK_IMAGE_CREATE_ALIAS_BIT;
@@ -2959,7 +2962,7 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
     int ums = VKA_ENV("DM_VK_IMG_UPDATE_MS", 0), saver = cfg.saver > 0;
     uint64_t tnow = ums > 0 || saver ? now_ns() : 0;
     int saver_log_due = saver && (!saver_log_ns || tnow - saver_log_ns >= 30000000000ull);
-    if (g_img_lim && !saver_log_due && saver == (g_img_saver.cap != 0) && cur_frame < g_lim_frame + (g_psi.pressed || g_img_load.frame ? 15 : 60)
+    if (g_img_lim && !saver_log_due && saver == (g_img_saver.cap != 0) && cur_frame < g_lim_frame + (g_psi.pressed || g_img_load.frame || saver ? 15 : 60)
         && !(ums > 0 && tnow - lim_ns >= (uint64_t)ums * 1000000ull)) return;
     g_lim_frame = cur_frame; lim_ns = tnow;
     uint64_t imgs = g_img_bytes + vka_imem_zbytes();
@@ -3047,7 +3050,8 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
         g_img_saver.dry_bytes = 0;
         g_img_saver.anon = g_img_saver.swap = 0;
         g_img_saver.cpu_known = vkrs_status(&g_img_saver.anon, &g_img_saver.swap);
-        in.saver_budget = vktl_saver_budget(&cfg, VKA_ENV("DM_VK_RAM_BUDGET_MB", 0), vka_mem_total());
+        int budget_mb = VKA_ENV("DM_VK_RAM_BUDGET_MB", 0);
+        in.saver_budget = vktl_saver_budget(&cfg, budget_mb, vka_mem_total());
         in.cache_allocated = vka_imem_cache_bytes(&g_img_saver.slack);
         uint64_t cpu_bytes = g_img_saver.anon + g_img_saver.swap;
         // Image memory of the app's own pages is in cpu_bytes: only KGSL's counters leave it out, so the other two estimates must not add it again
@@ -3060,6 +3064,39 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
         g_img_saver.gpu_source = gpu_source ? gpu_source : "cache allocation estimate";
         g_img_saver.cache = in.cache_allocated;
         g_img_saver.cap = vktl_saver_cap(&in);
+        // Swap-aware clamp: once VmSwap exceeds 200 MiB (and no explicit DM_VK_RAM_BUDGET_MB is set), actively tighten the
+        // cache cap into 1400..1800 MiB and total budget to ~5.4 GiB (5529 MiB) so LRU eviction stops swap death spirals.
+        // Keep a 600-frame yaw-protected working set until VmSwap exceeds 400 MiB; step down to 300 (or 120 >800 MiB) if severe.
+        static int swap_clamped;
+        uint64_t swap_mib = g_img_saver.swap >> 20;
+        if (budget_mb <= 0 && swap_mib > 200) {
+            uint64_t target_budget = 5529ull * VKTL_MIB; // ~5.4 GiB
+            if (in.saver_budget > target_budget) {
+                in.saver_budget = target_budget;
+                g_img_saver.budget = target_budget;
+            }
+            uint64_t swap_cap_mib = swap_mib >= 400 ? 1400 : (1800 - ((swap_mib - 200) * 400) / 200);
+            uint64_t swap_cap = swap_cap_mib * VKTL_MIB;
+            int want_keep = swap_mib > 800 ? 120 : swap_mib > 400 ? VKTL_SAVER_KEEP_FRAMES : 600;
+            if (want_keep != frames) {
+                frames = want_keep;
+                in.recent_bytes = img_used_bytes(cur_frame, (uint64_t)frames);
+                g_img_saver.keep_frames = frames;
+                g_img_saver.keep = vktl_saver_keep(&in);
+            }
+            uint64_t recalc_cap = vktl_saver_cap(&in);
+            uint64_t eff_cap = swap_cap < recalc_cap ? swap_cap : recalc_cap;
+            if (eff_cap < g_img_saver.keep) eff_cap = g_img_saver.keep;
+            if (!g_img_saver.cap || eff_cap < g_img_saver.cap) g_img_saver.cap = eff_cap;
+            if (!swap_clamped) {
+                swap_clamped = 1;
+                VLOG("RAM saver swap-pressure: swap=%llu MiB, cap=%.0f MiB, budget=%.0f MiB, keep=%d frames",
+                     (unsigned long long)swap_mib, g_img_saver.cap / 1048576.0, g_img_saver.budget / 1048576.0, frames);
+            }
+        } else if (swap_clamped && swap_mib <= 160) {
+            swap_clamped = 0;
+            VLOG("RAM saver swap-pressure eased: swap=%llu MiB", (unsigned long long)swap_mib);
+        }
         lim = vktl_saver_limit(lim, vktl_saver_live_limit(g_img_saver.cap, g_img_saver.slack, g_img_saver.keep));
         if (!source_logged) { source_logged = 1; VLOG("RAM saver GPU memory source: %s", g_img_saver.gpu_source); }
     } else { g_img_saver.cap = 0; saver_log_ns = 0; }

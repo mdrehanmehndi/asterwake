@@ -24,6 +24,9 @@
 #include <string.h>
 #include "vka_tstick.h"
 #include "vka_hotfix.h"
+#if __has_include("game_profile.h")
+#include "game_profile.h"
+#endif
 
 typedef struct { uint64_t serial; p_set_rt rt; int has_rt; p_scissor sc; int has_sc; int64_t copy_stride, copy_img_stride; int rc_skip, rc_eval, rc_gpu, rc_cat; uint32_t rc_slot, rc_inv; vka_dstate d; vka_tf_queue tf; } qstate;   // what a queue keeps between submissions (d: the draw state, vka_draw.c; rc_gpu .. rc_inv: Render conditions on the GPU)
 static qstate S;
@@ -424,7 +427,7 @@ typedef struct { VkCommandBuffer cb; uint32_t first, n; } rcg_cp;
 static void rcg_copy_cmd(const void *a) { rcg_cp w; memcpy(&w, a, sizeof w); if (!vka_hung()) G.copy(w.cb, OQ.pool, w.first, w.n, G.buf, 4ull * w.first, 4, VK_QUERY_RESULT_WAIT_BIT); }
 static void rcg_flush(void) {   // sub_commit, outside any pass: the queries this submission began (each ended in its pass), copied to their slots
     if (!g_cb || vka_hung() || g_oq != 1 || g_oq_head == g_rcg_copied || !rcg_init()) return;
-    if (!VKA_ENV("DM_VK_RC_GPU", 0)) { g_rcg_lo = g_rcg_copied = g_oq_head; return; }   // (none copied: no condition may use them)
+    if (!VKA_ENV("DM_VK_RC_GPU", vka_rc_gpu_default(DM_GAME_ID))) { g_rcg_lo = g_rcg_copied = g_oq_head; return; }   // (none copied: no condition may use them)
     for (uint64_t s = g_rcg_copied; s < g_oq_head;) {
         uint32_t i = (uint32_t)(s % OQ_N), k = (uint32_t)(g_oq_head - s < OQ_N - i ? g_oq_head - s : OQ_N - i);
         rcg_cp w = {g_cb, i, k}; if (!vka_enc_call(rcg_copy_cmd, &w, sizeof w)) rcg_copy_cmd(&w);
@@ -1427,6 +1430,8 @@ static int sup_clear(const vka_img *im, uint32_t lv, uint32_t l0, uint32_t nl, i
     return whole && !lv && im->levels == 1 && !l0 && nl == vka_img_slices(im, lv) ? VKA_SUP_CLEAR : VKA_SUP_PART;
 }
 int vka_grid_paint_context(char *buf, size_t size, int skip) {
+    extern int vka_grid_log_on(void);
+    if (!vka_grid_log_on()) return 0;
     static uint64_t window;
     static unsigned lines[2];
     uint64_t w = g_frame / 600;
@@ -2553,7 +2558,7 @@ static int rc_block_ok(const uint8_t *p) {
 }
 // OP_RENDER_COND on two counter records (mode 0 / 1): 1 = skipped on the CPU. Sets S.rc_cat and, for a block that goes to the GPU, S.rc_gpu / rc_slot / rc_inv
 static int rc_cond(const p_render_cond *rc, const uint8_t *next) {
-    int on = VKA_ENV("DM_VK_RC_GPU", 0) != 0, why, which, inv; uint64_t q[2]; rcg_side s[2];
+    int on = VKA_ENV("DM_VK_RC_GPU", vka_rc_gpu_default(DM_GAME_ID)) != 0, why, which, inv; uint64_t q[2]; rcg_side s[2];
     rc_side(rc->addr, on, &s[0], &q[0]); rc_side(rc->addr + 16, on, &s[1], &q[1]);
     int r = rcg_decide(rc->mode, s[0], s[1], !on ? 0 : G.buf ? 2 : 1, &why, &which, &inv);
     if (r == RCG_GPU && !rc_block_ok(next)) { r = RCG_UNKNOWN; why = RCGF_BLOCK; }

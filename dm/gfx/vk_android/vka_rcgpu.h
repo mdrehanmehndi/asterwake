@@ -3,6 +3,10 @@
 #ifndef VKA_RCGPU_H
 #define VKA_RCGPU_H
 #include <stdint.h>
+#include <string.h>
+static inline int vka_rc_gpu_default(const char *game_id) {
+    return game_id && !strcmp(game_id, "0400486024DEC000");
+}
 enum { RCG_CPU_DRAW, RCG_CPU_SKIP, RCG_UNKNOWN, RCG_GPU, RCG_N };
 // Why a condition stayed unknown (the statistics line names them in this order)
 enum { RCGF_OFF,      // DM_VK_RC_GPU=0
