@@ -3553,7 +3553,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             }
         }
         static const VkFragmentShadingRateCombinerOpKHR ops[2] = {
-            VK_FRAGMENT_SHADING_RATE_COMBINE_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINE_OP_KEEP_KHR};
+            VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR, VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR};
         DY_SET1(vsr, (sr.width << 4) | sr.height, vk.vkCmdSetFragmentShadingRateKHR(g_cb, &sr, ops));
     }
     DY.valid = 1;
