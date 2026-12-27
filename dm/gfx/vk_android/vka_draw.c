@@ -3283,7 +3283,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     }
     uint32_t tgen = vka_tex_gen();
     {
-        static struct { uint32_t tgen; uint64_t s_tex[VKA_NSTAGE]; vka_shader *sh[VKA_NSTAGE]; const vka_rt *rt; int has_rt; uint64_t tid_h; int valid; } mi_m;
+        static struct { uint32_t tgen; uint64_t s_tex[VKA_NSTAGE]; vka_shader *sh[VKA_NSTAGE]; p_set_rt rt; int has_rt; uint64_t tid_h; int valid; } mi_m;
         uint64_t tid_h = 1469598103934665603ull;
         for (int st = 0; st < VKA_NSTAGE; st++) if (sh[st]) {
             tid_h = (tid_h ^ (uint64_t)g_wk.n[st]) * 1099511628211ull;
@@ -3291,7 +3291,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             for (int i = 0; i < g_wk.n[st]; i++) if (r[i].tid)
                 tid_h = (tid_h ^ ((uint64_t)(uint32_t)r[i].tid | (uint64_t)r[i].dim << 32 | (uint64_t)r[i].what << 48)) * 1099511628211ull;
         }
-        int mi_hit = mi_m.valid && mi_m.tgen == tgen && mi_m.rt == rt && mi_m.has_rt == has_rt && mi_m.tid_h == tid_h &&
+        int mi_hit = mi_m.valid && mi_m.tgen == tgen && rt_same(&mi_m.rt, mi_m.has_rt, rt, has_rt) && mi_m.tid_h == tid_h &&
                      !memcmp(mi_m.s_tex, d->s_tex, sizeof d->s_tex) && !memcmp(mi_m.sh, sh, sizeof mi_m.sh);
         if (!mi_hit) {
             if (make_images(d, sh, 1)) {
@@ -3301,7 +3301,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
                 if (group) vka_tex_ahead_end();
                 tgen = vka_tex_gen();
             } else {
-                mi_m.tgen = tgen; mi_m.rt = rt; mi_m.has_rt = has_rt; mi_m.tid_h = tid_h;
+                mi_m.tgen = tgen; mi_m.has_rt = has_rt; if (has_rt) mi_m.rt = *rt; mi_m.tid_h = tid_h;
                 memcpy(mi_m.s_tex, d->s_tex, sizeof d->s_tex); memcpy(mi_m.sh, sh, sizeof mi_m.sh);
                 mi_m.valid = 1;
             }
