@@ -92,7 +92,7 @@ int main(void) {
     uint32_t raw_p = *(volatile uint32_t *)(base + 0x04ea4000ULL + OOT_TC_PITCH_BITS_OFF);
     float fy, fp; memcpy(&fy, &raw_y, 4); memcpy(&fp, &raw_p, 4);
     assert(approx(fy, -16.0f, 1e-4f));
-    assert(approx(fp, 4.4f, 1e-4f));
+    assert(approx(fp, 2.4f, 1e-4f));
 
     // Flush as locked increments discarded_locked and zeroes slots
     oot_touch_cam_flush(1);
@@ -100,6 +100,16 @@ int main(void) {
     assert(disc == 1);
     assert(*(volatile uint32_t *)(base + 0x04ea4000ULL + OOT_TC_YAW_BITS_OFF) == 0);
     assert(*(volatile uint32_t *)(base + 0x04ea4000ULL + OOT_TC_PITCH_BITS_OFF) == 0);
+
+    // 4. Test 3rd-person pitch delta clamping (both ends + no snap when already outside + NaN safety)
+    float cdp = 0.0f;
+    assert(oot_tc_clamp_pitch_delta(15.0f, 50.0f, -25.0f, 32.0f, &cdp) == 1 && approx(cdp, 17.0f, 1e-4f));
+    assert(oot_tc_clamp_pitch_delta(15.0f, -60.0f, -25.0f, 32.0f, &cdp) == 1 && approx(cdp, -40.0f, 1e-4f));
+    assert(oot_tc_clamp_pitch_delta(40.0f, 10.0f, -25.0f, 32.0f, &cdp) == 1 && approx(cdp, 0.0f, 1e-4f));
+    assert(oot_tc_clamp_pitch_delta(40.0f, -5.0f, -25.0f, 32.0f, &cdp) == 0 && approx(cdp, -5.0f, 1e-4f));
+    assert(oot_tc_clamp_pitch_delta(-30.0f, -10.0f, -25.0f, 32.0f, &cdp) == 1 && approx(cdp, 0.0f, 1e-4f));
+    assert(oot_tc_clamp_pitch_delta(15.0f, 5.0f, -25.0f, 32.0f, &cdp) == 0 && approx(cdp, 5.0f, 1e-4f));
+    assert(oot_tc_clamp_pitch_delta(15.0f, NAN, -25.0f, 32.0f, &cdp) == 1 && approx(cdp, 0.0f, 1e-4f));
 
     munmap(base, img_sz);
     printf("t_oot_touch_cam: ALL CHECKS PASSED\n");

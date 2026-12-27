@@ -7,7 +7,7 @@
 
 // Free region inside the 16 KiB dm_fps_state RW page (0x00..0x47 used by FRAME_STEP / OOT_PATCHES).
 #define OOT_TC_STATE_OFF          0x48u
-#define OOT_TC_STATE_END          0x80u
+#define OOT_TC_STATE_END          0x88u
 #define OOT_TC_ENABLED_OFF        0x48u   // uint32_t: 1 = active, 0 = off
 #define OOT_TC_AIM_SCALE_OFF      0x4cu   // float: Aiming multiplier (default 0.65f)
 #define OOT_TC_YAW_BITS_OFF       0x50u   // atomic float: pending delta_yaw_deg
@@ -17,19 +17,25 @@
 #define OOT_TC_TICK_SEQ_OFF       0x60u   // atomic uint32_t: monotonic camera-site heartbeat
 #define OOT_TC_LOCKED_FLAG_OFF    0x64u   // uint32_t: per-call locked marker from locked branches
 #define OOT_TC_LAST_YAW_OFF       0x68u   // float: last injected delta_yaw_deg
-#define OOT_TC_LAST_PITCH_OFF     0x6cu   // float: last injected delta_pitch_deg
+#define OOT_TC_LAST_PITCH_OFF     0x6cu   // float: last injected delta_pitch_deg (post-clamp)
 #define OOT_TC_ACTIVE_FLAG_OFF    0x70u   // uint32_t: 1 once trampolines installed
 #define OOT_TC_IN_AIM_OFF         0x74u   // uint32_t: per-call Aiming marker
+#define OOT_TC_PITCH_MIN_OFF      0x78u   // float: 3rd-person min pitch clamp deg (default -25.0f)
+#define OOT_TC_PITCH_MAX_OFF      0x7cu   // float: 3rd-person max pitch clamp deg (default +32.0f)
+#define OOT_TC_CUR_PITCH_OFF      0x80u   // float: live [x19+0x18c] pitch deg from orbit hook
+#define OOT_TC_PITCH_CLAMPED_OFF  0x84u   // atomic uint32_t: count of pitch-clamped injections
 
 typedef struct {
     int enabled;       // master enable (default 1)
     int invert_x;      // default 0
     int invert_y;      // default 0
     float sens_x;      // yaw deg/mm (default 3.2, range 0.5..12.0)
-    float sens_y;      // pitch deg/mm (default 2.2, range 0.5..12.0)
+    float sens_y;      // pitch deg/mm (default 1.2, range 0.5..12.0)
     float aim_scale;   // first-person aim multiplier (default 0.65, range 0.1..2.0)
     float accel;       // flick accel above 120 mm/s (default 0.0, range 0.0..2.0)
     float smooth;      // optional EMA smoothing (default 0.0, range 0.0..0.3)
+    float pitch_min;   // 3rd-person min pitch deg (default -25.0)
+    float pitch_max;   // 3rd-person max pitch deg (default +32.0)
 } oot_tc_cfg;
 
 // Pure math helper (unit-tested): converts physical (dx_mm, dy_mm, dt_ms) into (delta_yaw_deg, delta_pitch_deg).
@@ -39,6 +45,10 @@ typedef struct {
 void oot_tc_compute_delta(const oot_tc_cfg *cfg, float *smooth_vx, float *smooth_vy,
                           float dx_mm, float dy_mm, float dt_ms,
                           float *out_yaw_deg, float *out_pitch_deg);
+
+// Pure clamp helper (unit-tested): delta-limits dpitch so cur_pitch + dpitch stays within [pitch_min, pitch_max]
+// without snapping if cur_pitch is already outside bounds. Returns 1 if clamped, 0 otherwise.
+int oot_tc_clamp_pitch_delta(float cur_pitch, float dpitch, float pitch_min, float pitch_max, float *out_dpitch);
 
 // Called by loader.c for main (e0f3ccfaf50065ae4ea01eb5aeb13b1a) before sealing RX permissions.
 // Returns 1 if trampolines were installed into code_page (16 KiB, within +-128 MiB of main), 0 if skipped.

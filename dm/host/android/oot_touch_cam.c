@@ -57,8 +57,9 @@ static _Atomic int g_installed;
 static _Atomic int g_cfg_inited;
 static oot_tc_cfg g_cfg = {
     .enabled = 1, .invert_x = 0, .invert_y = 0,
-    .sens_x = 3.2f, .sens_y = 2.2f, .aim_scale = 0.65f,
+    .sens_x = 3.2f, .sens_y = 1.2f, .aim_scale = 0.65f,
     .accel = 0.0f, .smooth = 0.0f,
+    .pitch_min = -25.0f, .pitch_max = 32.0f,
 };
 static float g_smooth_vx, g_smooth_vy;
 static uint32_t g_last_seq;
@@ -130,6 +131,9 @@ static void cfg_init_once(void) {
     g_cfg.smooth    = env_f("DM_TOUCH_CAM_SMOOTH", g_cfg.smooth, 0.0f, 0.3f);
     g_cfg.invert_x  = env_i("DM_TOUCH_CAM_INVERT_X", g_cfg.invert_x);
     g_cfg.invert_y  = env_i("DM_TOUCH_CAM_INVERT_Y", g_cfg.invert_y);
+    g_cfg.pitch_min = env_f("DM_TOUCH_CAM_PITCH_MIN", g_cfg.pitch_min, -85.0f, 0.0f);
+    g_cfg.pitch_max = env_f("DM_TOUCH_CAM_PITCH_MAX", g_cfg.pitch_max, 0.0f, 85.0f);
+    if (g_cfg.pitch_min > g_cfg.pitch_max) { float t = g_cfg.pitch_min; g_cfg.pitch_min = g_cfg.pitch_max; g_cfg.pitch_max = t; }
 }
 
 static void push_cfg_to_state(void) {
@@ -137,6 +141,32 @@ static void push_cfg_to_state(void) {
     if (!st) return;
     atomic_store_u32((uint32_t *)(st + OOT_TC_ENABLED_OFF), g_cfg.enabled ? 1u : 0u);
     atomic_store_u32((uint32_t *)(st + OOT_TC_AIM_SCALE_OFF), f2u(g_cfg.aim_scale));
+    atomic_store_u32((uint32_t *)(st + OOT_TC_PITCH_MIN_OFF), f2u(g_cfg.pitch_min));
+    atomic_store_u32((uint32_t *)(st + OOT_TC_PITCH_MAX_OFF), f2u(g_cfg.pitch_max));
+}
+
+int oot_tc_clamp_pitch_delta(float cur_pitch, float dpitch, float pitch_min, float pitch_max, float *out_dpitch) {
+    if (!isfinite(cur_pitch) || !isfinite(dpitch)) {
+        if (out_dpitch) *out_dpitch = 0.0f;
+        return 1;
+    }
+    if (dpitch > 0.0f) {
+        float allowed = pitch_max - cur_pitch;
+        if (allowed < 0.0f) allowed = 0.0f;
+        if (dpitch > allowed) {
+            if (out_dpitch) *out_dpitch = allowed;
+            return 1;
+        }
+    } else if (dpitch < 0.0f) {
+        float allowed = pitch_min - cur_pitch;
+        if (allowed > 0.0f) allowed = 0.0f;
+        if (dpitch < allowed) {
+            if (out_dpitch) *out_dpitch = allowed;
+            return 1;
+        }
+    }
+    if (out_dpitch) *out_dpitch = dpitch;
+    return 0;
 }
 
 void oot_tc_compute_delta(const oot_tc_cfg *cfg, float *smooth_vx, float *smooth_vy,
@@ -262,12 +292,14 @@ void oot_touch_cam_log_stats(int force) {
     uint32_t hits = 0, disc = 0, ticks = 0;
     float ly = 0.0f, lp = 0.0f;
     oot_touch_cam_stats(&hits, &ly, &lp, &disc, &ticks);
+    float cur_p = u2f(atomic_load_u32((uint32_t *)(st + OOT_TC_CUR_PITCH_OFF)));
+    uint32_t clamped = atomic_load_u32((uint32_t *)(st + OOT_TC_PITCH_CLAMPED_OFF));
     if (!force && hits == g_last_log_hits && disc == g_last_log_disc) return;
     g_last_log_ns = now;
     g_last_log_hits = hits;
     g_last_log_disc = disc;
-    LOG("[touchcam] inject_hits=%u yaw_deg=%.2f pitch_deg=%.2f last_dyaw=%.2f last_dpitch=%.2f discarded_locked=%u ticks=%u",
-        hits, g_total_yaw_deg, g_total_pitch_deg, ly, lp, disc, ticks);
+    LOG("[touchcam] inject_hits=%u yaw_deg=%.2f pitch_deg=%.2f cur_pitch=%.2f clamp_hits=%u last_dyaw=%.2f last_dpitch=%.2f discarded_locked=%u ticks=%u",
+        hits, g_total_yaw_deg, g_total_pitch_deg, cur_p, clamped, ly, lp, disc, ticks);
 }
 
 // ---- AArch64 trampoline encoder (ARMv8.0+ compatible, PAC-safe) ----
@@ -353,7 +385,7 @@ static void emit_atomic_take(asm_t *a, int wt, uint32_t off) {
     emit(a, enc_stlxr_w(17, 31, 16));
     emit(a, enc_cbnz_w(17, -2));
 }
-// Save/restore x13-x17, s16-s17, nzcv on [sp, #-64]..[sp]
+// Save/restore x13-x17, s16-s18, nzcv on [sp, #-64]..[sp]
 static void emit_save(asm_t *a) {
     emit(a, 0xd10103ffu);   // sub sp, sp, #64
     emit(a, 0xa9003feeu);   // stp x14, x15, [sp, #0]
@@ -363,8 +395,10 @@ static void emit_save(asm_t *a) {
     emit(a, 0xf90017eeu);   // str x14, [sp, #40]
     emit(a, 0xbd0033f0u);   // str s16, [sp, #48]
     emit(a, 0xbd0037f1u);   // str s17, [sp, #52]
+    emit(a, 0xbd003bf2u);   // str s18, [sp, #56]
 }
 static void emit_restore(asm_t *a) {
+    emit(a, 0xbd403bf2u);   // ldr s18, [sp, #56]
     emit(a, 0xbd4037f1u);   // ldr s17, [sp, #52]
     emit(a, 0xbd4033f0u);   // ldr s16, [sp, #48]
     emit(a, 0xf94017eeu);   // ldr x14, [sp, #40]
@@ -415,15 +449,50 @@ static uint64_t build_stub_orbit(asm_t *a, uint64_t state_va, uint64_t resume_va
 
     // Free: atomically consume yaw & pitch
     size_t lbl_free = a->pos;
+    // Record live 3rd-person camera pitch [x19+0x18c] for telemetry & clamping
+    emit(a, enc_ldr_s(18, 19, 0x18c));
+    emit(a, 0xbd0081b2u);   // str s18, [x13, #0x80] (OOT_TC_CUR_PITCH_OFF)
+
     emit_atomic_take(a, 14, OOT_TC_YAW_BITS_OFF);
     emit_atomic_take(a, 15, OOT_TC_PITCH_BITS_OFF);
     emit(a, 0x2a0f01d0u);   // orr w16, w14, w15
     size_t br_none = a->pos; emit(a, 0);
 
-    emit(a, enc_fmov_s_w(16, 14));
+    // Clamp dpitch (s17) against [pitch_min, pitch_max] relative to live cur_pitch (s18)
+    // Delta-limiting: never snaps if cur_pitch is already outside bounds (e.g. post-cutscene).
     emit(a, enc_fmov_s_w(17, 15));
-    emit(a, enc_fadd_s(9, 9, 16));    // s9 += delta_yaw_deg
-    emit(a, enc_fadd_s(0, 0, 17));    // s0 += delta_pitch_deg
+    size_t br_pzero = a->pos; emit(a, 0);             // cbz w15, lbl_apply
+    emit(a, 0x1e202228u);                              // fcmp s17, #0.0
+    size_t br_pneg = a->pos; emit(a, 0);               // b.lt lbl_pneg
+    // dpitch > 0: allowed = max(0, pitch_max - cur_pitch)
+    emit(a, enc_ldr_s(16, 13, OOT_TC_PITCH_MAX_OFF));
+    emit(a, 0x1e323a10u);                              // fsub s16, s16, s18
+    emit(a, enc_fmov_s_w(18, 31));                     // fmov s18, wzr (0.0)
+    emit(a, 0x1e322200u);                              // fcmp s16, s18
+    emit(a, 0x1e32ce10u);                              // fcsel s16, s16, s18, gt
+    emit(a, 0x1e302220u);                              // fcmp s17, s16
+    size_t br_pok1 = a->pos; emit(a, 0);               // b.le lbl_apply
+    emit(a, 0x1e204211u);                              // fmov s17, s16
+    emit_atomic_inc(a, OOT_TC_PITCH_CLAMPED_OFF);
+    size_t br_pok2 = a->pos; emit(a, 0);               // b lbl_apply
+
+    // dpitch < 0: allowed = min(0, pitch_min - cur_pitch)
+    size_t lbl_pneg = a->pos;
+    emit(a, enc_ldr_s(16, 13, OOT_TC_PITCH_MIN_OFF));
+    emit(a, 0x1e323a10u);                              // fsub s16, s16, s18
+    emit(a, enc_fmov_s_w(18, 31));                     // fmov s18, wzr (0.0)
+    emit(a, 0x1e322200u);                              // fcmp s16, s18
+    emit(a, 0x1e32be10u);                              // fcsel s16, s16, s18, lt
+    emit(a, 0x1e302220u);                              // fcmp s17, s16
+    size_t br_pok3 = a->pos; emit(a, 0);               // b.ge lbl_apply
+    emit(a, 0x1e204211u);                              // fmov s17, s16
+    emit_atomic_inc(a, OOT_TC_PITCH_CLAMPED_OFF);
+
+    size_t lbl_apply = a->pos;
+    emit(a, enc_fmov_s_w(16, 14));
+    emit(a, 0x1e26022fu);                              // fmov w15, s17
+    emit(a, enc_fadd_s(9, 9, 16));                     // s9 += delta_yaw_deg
+    emit(a, enc_fadd_s(0, 0, 17));                     // s0 += clamped_dpitch_deg
     emit(a, enc_str_w(14, 13, OOT_TC_LAST_YAW_OFF));
     emit(a, enc_str_w(15, 13, OOT_TC_LAST_PITCH_OFF));
     emit_atomic_inc(a, OOT_TC_INJECT_HITS_OFF);
@@ -441,6 +510,11 @@ static uint64_t build_stub_orbit(asm_t *a, uint64_t state_va, uint64_t resume_va
     patch_rel(a, br_lk_zero, enc_cbz_w, 14, lbl_done);
     a->buf[br_lk_done] = enc_b(a->base_va + br_lk_done * 4ULL, a->base_va + lbl_done * 4ULL);
     patch_rel(a, br_none, enc_cbz_w, 16, lbl_done);
+    patch_rel(a, br_pzero, enc_cbz_w, 15, lbl_apply);
+    a->buf[br_pneg] = enc_b_cond(11 /*LT*/, (int32_t)(lbl_pneg - br_pneg));
+    a->buf[br_pok1] = enc_b_cond(13 /*LE*/, (int32_t)(lbl_apply - br_pok1));
+    a->buf[br_pok2] = enc_b(a->base_va + br_pok2 * 4ULL, a->base_va + lbl_apply * 4ULL);
+    a->buf[br_pok3] = enc_b_cond(10 /*GE*/, (int32_t)(lbl_apply - br_pok3));
     return entry;
 }
 
