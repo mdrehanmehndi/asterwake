@@ -465,7 +465,6 @@
     X(DM_VK_SCRATCH_READY,       2, live, mem, "", 0, "=<n>: 16 MiB staging blocks a helper (vk-stage) makes and maps ahead, taken when no idle block fits; 0: none") \
     X(DM_VK_SCRATCH_SMALL,       1, live, mem, "", 0, "1: with RAM saver Strong start a submission or upload batch with 4 MiB of staging if its first request is at most 1 MiB; 0: keep the 16 MiB size") \
     X(DM_VK_SET_NULLS,           0, restart, draw, "", 0, "1: writes null descriptors into descriptor sets written with vkUpdateDescriptorSets as before; by default an...") \
-    X(DM_VK_SGSR2_2PASS,         0, live, present, "", 0, "1: use Qualcomm Snapdragon GSR v2 TwoPassFS (dynamic rendering) for DM_VK_NDSR=3 instead of 3-pass compute") \
     X(DM_VK_SHADER_STATS,        0, live, shader, "1", 0, "1: counts draws and vertices per vertex / pixel / geometry shader set and logs the top 14 every 2 s as shader...") \
     X(DM_VK_SHARED_SPILL_MB,     16, live, draw, "", 0, "=<MiB>: the shared memory spill buffer of compute programs over the device's shared memory (vka_draw.c...") \
     X(DM_VK_SHLIB,               VKS_AT_USE, restart, shader, "", 0, "=<file>: the Vulkan shader library to load; default <module dir>/shaders/<Vulkan chain dir>/<library file>;...") \

@@ -83,7 +83,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zsh ninja-build perl curl xz-utils unzip cmake
+          sudo apt-get install -y -qq zsh ninja-build perl curl xz-utils unzip cmake spirv-tools
 
       - name: Setup Rust for aarch64-linux-android
         run: |
@@ -118,7 +118,28 @@ jobs:
         run: |
           zsh android/ondevice/build.sh "${{ runner.temp }}/ondevice-work" all
 
-      - name: Build Bootstrap APK (-PnxApp=opt -PnxGames=0400486024DEC000)
+      - name: Cache FSR 4.1 Lite + QNN 2.52.0 NPU stage
+        id: npu-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/npu-stage
+          key: npu-stage-2.52.0-${{ hashFiles('android/tools/stage_npu.py', 'dm/gfx/tools/fsr4_lite_720.py') }}
+
+      - name: Stage FSR 4.1 Lite + QNN 2.52.0 NPU payload (in-process HTP v75)
+        if: steps.npu-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          DL="${{ runner.temp }}/npu-dl"
+          mkdir -p "$DL"
+          curl -fSL --retry 3 -o "$DL/model.apk" \
+            "https://github.com/pellaaa93/asterwake/releases/download/v1.0.13-odin3-fsr4/asterwake-1.0.13-odin3-fsr4-debugkey.apk"
+          curl -fSL --retry 3 -o "$DL/qnn-runtime-2.52.0.aar" \
+            "https://repo.maven.apache.org/maven2/com/qualcomm/qti/qnn-runtime/2.52.0/qnn-runtime-2.52.0.aar"
+          python3 android/tools/stage_npu.py "$DL/model.apk" "$DL/qnn-runtime-2.52.0.aar" "${{ runner.temp }}/npu-stage"
+          rm -rf "$DL"
+          ls -lh "${{ runner.temp }}/npu-stage/assets/fsr4/fsr412_lite/" "${{ runner.temp }}/npu-stage/jni/arm64-v8a/"
+
+      - name: Build Bootstrap APK (-PnxApp=opt -PnxGames=0400486024DEC000 + FSR 4.1 Lite NPU)
         run: |
           cd android/app
           chmod +x gradlew
@@ -126,8 +147,10 @@ jobs:
             -PnxApp=opt \
             -PnxGames=${{ env.GAME_ID }} \
             -PnxPackStage="${{ runner.temp }}/ondevice-work/stage" \
-            -PnxVersion=1.3.4-oot-boot1 \
-            -PnxVersionCode=609 \
+            -PnxFsr4Files="${{ runner.temp }}/npu-stage/assets" \
+            -PnxFsr4Jni="${{ runner.temp }}/npu-stage/jni" \
+            -PnxVersion=1.3.4-oot-boot2-npu \
+            -PnxVersionCode=610 \
             apk
 
       - name: Verify 16 KB PT_LOAD alignment and nativeVerifyHotfixAbi & package artifacts
@@ -184,6 +207,19 @@ jobs:
           }
           EOF
           cat out-hotfix/manifest.json
+          strings "$SO_OUT" | grep -q "NDSR FSR 4.1 Lite" || { echo "ERROR: missing FSR 4.1 Lite in .so"; exit 1; }
+          for req in \
+            "assets/fsr4/fsr412_lite/0000.spv" \
+            "assets/fsr4/fsr412_lite/weights.bin" \
+            "assets/fsr4/fsr412_lite/720_0000.spv" \
+            "assets/fsr4/fsr412_lite/fsr412_lite_zc_i8.wpack" \
+            "assets/fsr4/fsr412_lite/720_fsr412_lite_zc_i8.wpack" \
+            "assets/fsr4/adsp/libQnnHtpV75Skel.so" \
+            "lib/arm64-v8a/libQnnHtpV75Stub.so" \
+            "lib/arm64-v8a/libQnnHtp.so"; do
+            unzip -l "$APK_OUT" "$req" >/dev/null || { echo "ERROR: missing $req in APK"; exit 1; }
+          done
+          echo "OK: FSR 4.1 Lite + QNN HTP v75 payload verified in APK & .so"
           ls -lh out-apk out-hotfix
 
       - name: Upload Asterwake-OoT-bootstrap-apk
@@ -244,6 +280,7 @@ jobs:
             -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON \
             -DNX_GAMES=${{ env.GAME_ID }} \
             -DNX_LSFG=ON \
+            -DNX_FSR4_LITE=ON \
             -DCMAKE_BUILD_TYPE=Release
           "$CMAKE" --build build-so --target nxhost_${{ env.GAME_ID }} -j"$(nproc)"
 
@@ -289,6 +326,8 @@ jobs:
           }
           EOF
           cat out-hotfix/manifest.json
+          strings "$SO_OUT" | grep -q "NDSR FSR 4.1 Lite" || { echo "ERROR: missing FSR 4.1 Lite in .so"; exit 1; }
+          echo "OK: FSR 4.1 Lite runtime verified in hotfix .so"
           ls -lh out-hotfix
 
       - name: Upload Asterwake-OoT-hotfix-so
