@@ -2731,11 +2731,12 @@ static void ra_sample(int id) {
     g_as.eligible++;
     ra_send(t, ra_source(t, nvn_tex_level_offset(&t->d, base), e->pgen), 1);
 }
+uint32_t vka_tex_gen(void) { return atomic_load_explicit(&g_tgen, memory_order_acquire); }
 int vka_tex_ahead(const int *ids, int n) {
     int mode = ahead_mode();
     if (!mode || !VKA_ENV("DM_VK_TEX_WILLNEED", 1)) return 0;
     nvn_pool_use(1); pthread_mutex_lock(&g_tmu);
-    if (img_pressed()) {
+    if (img_pressed() || (g_img_saver.swap >> 20) > 200) {
         // Mode 2 measures the same group with only the usual first-use hints (src_willneed).
         g_group = mode; g_as.groups++; g_as.ids += n;
         if (mode == 1) for (int i = 0; i < n; i++) ra_sample(ids[i]);
@@ -3059,25 +3060,25 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
         in.process_total = vktl_saver_total(cpu_bytes, vktl_sub(gpu_bytes, own), gpu_source != NULL, in.cache_allocated - own);
         g_img_saver.budget = in.saver_budget;
         g_img_saver.gpu = in.process_total - cpu_bytes;
-        g_img_saver.placed = vktl_saver_total_placed(0, vka_mem_placed_nolock(), VKA_ENV("DM_VK_RAM_BUDGET_PLACED", 1) != 0);
+        // VK_EXT_memory_budget already includes DEVICE_LOCAL|HOST_VISIBLE placed pools on unified Adreno/Turnip memory.
+        int budget_counts_placed = !g_img_saver.kgsl.known && gpu_source != NULL;
+        g_img_saver.placed = vktl_saver_total_placed(0, vka_mem_placed_nolock(), VKA_ENV("DM_VK_RAM_BUDGET_PLACED", 1) != 0 && !budget_counts_placed);
         in.process_total = vktl_saver_total_placed(in.process_total, g_img_saver.placed, 1);
         g_img_saver.gpu_source = gpu_source ? gpu_source : "cache allocation estimate";
         g_img_saver.cache = in.cache_allocated;
         g_img_saver.cap = vktl_saver_cap(&in);
-        // Swap-aware clamp: once VmSwap exceeds 200 MiB (and no explicit DM_VK_RAM_BUDGET_MB is set), actively tighten the
-        // cache cap into 1400..1800 MiB and total budget to ~5.4 GiB (5529 MiB) so LRU eviction stops swap death spirals.
-        // Keep a 600-frame yaw-protected working set until VmSwap exceeds 400 MiB; step down to 300 (or 120 >800 MiB) if severe.
+        // MemAvailable-driven swap-pressure clamp paired with the non-double-counted total.
         static int swap_clamped;
         uint64_t swap_mib = g_img_saver.swap >> 20;
-        if (budget_mb <= 0 && swap_mib > 200) {
-            uint64_t target_budget = 5529ull * VKTL_MIB; // ~5.4 GiB
+        if (budget_mb <= 0 && swap_mib > 160) {
+            uint64_t avail_budget = in.mem_avail ? vktl_sub(in.process_total + in.mem_avail, 1536ull * VKTL_MIB) : 4608ull * VKTL_MIB;
+            uint64_t target_budget = avail_budget < 4608ull * VKTL_MIB ? avail_budget : 4608ull * VKTL_MIB;
             if (in.saver_budget > target_budget) {
                 in.saver_budget = target_budget;
                 g_img_saver.budget = target_budget;
             }
-            uint64_t swap_cap_mib = swap_mib >= 1200 ? 900 : swap_mib >= 800 ? 1100 : swap_mib >= 400 ? 1300 : (1800 - ((swap_mib - 200) * 500) / 200);
-            uint64_t swap_cap = swap_cap_mib * VKTL_MIB;
-            int want_keep = swap_mib >= 1200 ? 60 : swap_mib >= 600 ? 120 : swap_mib >= 300 ? 300 : 600;
+            uint64_t swap_cap_mib = swap_mib >= 800 ? 700 : swap_mib >= 400 ? 850 : (1100 - ((swap_mib - 160) * 250) / 240);
+            int want_keep = swap_mib >= 600 ? 30 : swap_mib >= 300 ? 60 : 120;
             if (want_keep != frames) {
                 frames = want_keep;
                 in.recent_bytes = img_used_bytes(cur_frame, (uint64_t)frames);
@@ -3085,15 +3086,17 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
                 g_img_saver.keep = vktl_saver_keep(&in);
             }
             uint64_t recalc_cap = vktl_saver_cap(&in);
-            uint64_t eff_cap = swap_cap < recalc_cap ? swap_cap : recalc_cap;
-            if (eff_cap < g_img_saver.keep) eff_cap = g_img_saver.keep;
+            uint64_t eff_cap = swap_cap_mib * VKTL_MIB;
+            if (recalc_cap && recalc_cap < eff_cap) eff_cap = recalc_cap;
+            uint64_t hard_floor = img_ws_bytes(cur_frame);
+            if (eff_cap < hard_floor) eff_cap = hard_floor;
             if (!g_img_saver.cap || eff_cap < g_img_saver.cap) g_img_saver.cap = eff_cap;
             if (!swap_clamped) {
                 swap_clamped = 1;
-                VLOG("RAM saver swap-pressure: swap=%llu MiB, cap=%.0f MiB, budget=%.0f MiB, keep=%d frames",
-                     (unsigned long long)swap_mib, g_img_saver.cap / 1048576.0, g_img_saver.budget / 1048576.0, frames);
+                VLOG("RAM saver swap-pressure: swap=%llu MiB, cap=%.0f MiB, budget=%.0f MiB, keep=%d frames, avail=%.0f MiB",
+                     (unsigned long long)swap_mib, g_img_saver.cap / 1048576.0, g_img_saver.budget / 1048576.0, frames, in.mem_avail / 1048576.0);
             }
-        } else if (swap_clamped && swap_mib <= 160) {
+        } else if (swap_clamped && swap_mib <= 128) {
             swap_clamped = 0;
             VLOG("RAM saver swap-pressure eased: swap=%llu MiB", (unsigned long long)swap_mib);
         }
@@ -3363,7 +3366,7 @@ static int pfb_avail(void);
 // covered their entire address range. Leave these to normal image retirement.
 static int overwrite_writer(const vka_img *im, vka_img **w, int nw, int one2d) {
     if (im->f.vk == VK_FORMAT_R32_SFLOAT && im->levels == 1 && im->layers == 1 && im->depth <= 1) {
-        if (im->L.size <= VKTL_MIB) return nw;
+        if (im->L.size <= 5u * VKTL_MIB) return nw; // covers 683x384 & 1366x768 R32F depth/exposure pyramids
         // A later use or delayed pool feedback can belong to a larger depth
         // level still needed after several partial writes to its storage.
         if (im->last_frame > im->wr_frame) one2d = 0;
@@ -3458,7 +3461,7 @@ enum { MV_NWHY = 10 };
 static const char *const g_mv_why[MV_NWHY] = {"held from outside recording", "an old zero-shared image", "a level child or parent", "never written", "sparse", "soft", "video",
                                              "over 16 levels", "multisampled", "the old image of a put-off slot write"};
 static int img_unmovable(const vka_img *im) {
-    return im->holds ? 0 : im->zold ? 1 : im->par || im->nkids ? 2 : !im->inited ? 3 : im->rs ? 4 : im->soft ? 5 : im->is_video ? 6 : im->levels > 16 ? 7
+    return im->holds ? 0 : im->zold ? 1 : im->par || im->nkids ? 2 : !im->inited ? 3 : im->rs ? 4 : im->is_video ? 6 : im->levels > 16 ? 7
          : im->samples != 1 ? 8 : late_names(im->serial) ? 9 : -1;
 }
 static int img_movable(const vka_img *im) { return im->img && !im->m.z && img_unmovable(im) < 0; }
@@ -3523,6 +3526,27 @@ static int g_slots_incomplete;
 // The ordinary drain makes a replacement through image policy and checks its
 // shape. The load drain already has an exact replacement and its cached views.
 static vka_img *move_create(vka_img *im) {
+    if (im->soft) {
+        vka_img *n = calloc(1, sizeof *n);
+        if (!n) return NULL;
+        n->usage = im->usage;
+        if (image_create_handle(im, &n->img)) { free(n); return NULL; }
+        VkMemoryRequirements mr;
+        vk.vkGetImageMemoryRequirements(V.dev, n->img, &mr);
+        if (vka_imem_bind_kind(n->img, mr.memoryTypeBits, &mr, im->gpu_owned || im->mode == ST_ZERO, &n->m)) {
+            vk.vkDestroyImage(V.dev, n->img, NULL); free(n); return NULL;
+        }
+        view_ent **tail = &VIEWS(n);
+        for (view_ent *v = im->views; v; v = v->next) {
+            view_ent *w = malloc(sizeof *w);
+            if (!w) { img_destroy(n); return NULL; }
+            *w = *v; w->next = NULL;
+            if (image_create_view(n, v->f, v->t, v->asp, v->l0, v->nl, v->a0, v->na, &v->swz, &w->v)) { free(w); img_destroy(n); return NULL; }
+            *tail = w; tail = &w->next;
+        }
+        n->bytes = im->bytes; n->soft = im->soft; n->soft_saved = im->soft_saved;
+        return n;
+    }
     tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.d = im->d; t.L = im->L;
     if (im->usage & VK_IMAGE_USAGE_STORAGE_BIT) t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;   // (made with storage use, or upgraded to it)
     g_imkind = im->gpu_owned || im->mode == ST_ZERO;
@@ -3549,7 +3573,7 @@ static int img_move(vka_img *im, VkCommandBuffer cb, vka_img *reserved) {
     VkImage oi = im->img; vka_imem od = im->m; void *ov = im->views; uint64_t ob = im->bytes;
     uint64_t pf = vka_rp_prep_fence();
     if (reserved) move_slots(im, n, NULL);
-    else {
+    else if (!im->soft) {
         im->usage = n->usage; im->cflags = n->cflags; im->nvf = n->nvf; memcpy(im->vf, n->vf, sizeof im->vf);
         im->bytes = n->bytes; im->fl = n->fl; im->pool_fit = n->pool_fit; g_img_bytes -= ob;
     }
@@ -3816,6 +3840,7 @@ static void vka_tex_prune_locked(void) {
     // DM_VK_IMG_DIAG: what keeps each image from this pass, by the first rule that keeps it and frames since it was drawn (prune_blk_log). Since 484 (e8v, 2026-12-11:
     // 469 MiB counted evictable at death, but the light atlases a pool slot names never are)
     int once_pf = g_park_once_bytes && vktl_park_once_pressure(cfg.saver, g_img_tight, saver_due) ? park_frames() : 0;
+    uint64_t shield_win = (g_img_saver.swap >> 20) >= 300 ? 180 : VKTL_SHIELD_WINDOW;
     unsigned rc_start = g_rc.at;
     int dg = VKA_ENVF("DM_VK_IMG_DIAG", 0.0) > 0;
     if (dg) memset(g_pblk, 0, sizeof g_pblk);
@@ -3829,10 +3854,10 @@ static void vka_tex_prune_locked(void) {
                    !vktl_skip_keep(g_img_saver.keep_frames, cur_frame, im->last_frame) && !img_pool_dead(im) && park_once_stale(im, cur_frame, once_pf);
         int base = !once && base_due && !vktl_skip_ws(&cfg, pinned, cur_frame, im->last_frame) && !vktl_skip_keep(g_img_keep_fr, cur_frame, im->last_frame);
         // Apart from these keeps only uploadable images can go to meet the process budget. The ordinary prune keeps its own eligibility and target.
-        int saver = saver_due && vktl_saver_candidate((uint64_t)g_img_saver.keep_frames, cur_frame, im->last_frame, im->bytes, im->holds, im->gpu_owned && !once, im->is_video, im->saver_recurs);
-        int room = room_due && vktl_saver_candidate(VKTL_WS_FRAMES, cur_frame, im->last_frame, im->bytes, im->holds, im->gpu_owned, im->is_video, im->saver_recurs);
+        int saver = saver_due && vktl_saver_candidate_win((uint64_t)g_img_saver.keep_frames, cur_frame, im->last_frame, im->bytes, im->holds, im->gpu_owned && !once, im->is_video, im->saver_recurs, shield_win);
+        int room = room_due && vktl_saver_candidate_win(VKTL_WS_FRAMES, cur_frame, im->last_frame, im->bytes, im->holds, im->gpu_owned, im->is_video, im->saver_recurs, shield_win);
         if (!base && !saver && !room) {   // (an image past the saver's own window that it still refuses is GPU-written or in use: vktl_saver_candidate)
-            uint64_t sk = im->saver_recurs && (uint64_t)g_img_saver.keep_frames < VKTL_SHIELD_WINDOW ? VKTL_SHIELD_WINDOW : (uint64_t)g_img_saver.keep_frames;
+            uint64_t sk = im->saver_recurs && (uint64_t)g_img_saver.keep_frames < shield_win ? shield_win : (uint64_t)g_img_saver.keep_frames;
             int aged = saver_due && !vktl_skip_keep(sk, cur_frame, im->last_frame);
             PBLK(!aged ? PB_WINDOW : im->gpu_owned ? PB_GPU : PB_USE, im); continue;
         }

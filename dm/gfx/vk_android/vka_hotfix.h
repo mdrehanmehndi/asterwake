@@ -18,5 +18,6 @@ void vka_hotfix_note_gmem_vs(int sites);
 void vka_hotfix_note_fp16(int ops);
 void vka_hotfix_note_fp16_skip_nan(void);
 void vka_hotfix_note_fp16_err(void);
+void vka_hotfix_note_vs_sink(int ops);
 void vka_hotfix_note_sgsr2(int used_depth, int cam_reset);
 void vka_hotfix_stats_line(uint64_t frame);

@@ -244,6 +244,7 @@ static int lib_ready(void) {
 // layer entries rebuilt since are counted stale. A layer mapped while the game runs does not change the run's stamp
 static uint64_t fnv(const void *p, size_t n, uint64_t h) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull; return h; }
 static _Atomic int g_fp16_mode = -1;
+static _Atomic int g_vs_sink_mode = -1;
 int vka_shader_fp16_mode(void) {
     int cur = atomic_load_explicit(&g_fp16_mode, memory_order_relaxed);
     if (cur >= 0) return cur;
@@ -252,6 +253,14 @@ int vka_shader_fp16_mode(void) {
     if (m < 0) m = 0;
     if (m > 2) m = 2;
     atomic_store_explicit(&g_fp16_mode, m, memory_order_relaxed);
+    return m;
+}
+int vka_shader_vs_sink(void) {
+    int cur = atomic_load_explicit(&g_vs_sink_mode, memory_order_relaxed);
+    if (cur >= 0) return cur;
+    const char *e = getenv("DM_VK_VS_SINK");
+    int m = (e && atoi(e) != 0) ? 1 : 0;
+    atomic_store_explicit(&g_vs_sink_mode, m, memory_order_relaxed);
     return m;
 }
 static int fp16_is_volume_fog_cs(uint64_t key) {
@@ -291,6 +300,8 @@ uint64_t vka_shader_lib_id(void) {
             h = fnv("fp16_v1", 7, h);
             h = fnv(&mb, 1, h);
         }
+        if (vka_shader_vs_sink() > 0)
+            h = fnv("vssink_v1", 9, h);
         if (!h) h = 1;
     }
     pthread_mutex_unlock(&g_mu);
@@ -711,6 +722,23 @@ static void fp16_relaxed_pass(const dmsh_vk_entry *e, uint32_t **w, size_t *nb) 
             VRED("fp16: shader %016llx RelaxedPrecision failed (%s)", (unsigned long long)e->key, e2);
     }
 }
+static void vs_sink_pass(const dmsh_vk_entry *e, uint32_t **w, size_t *nb) {
+    if (!vka_shader_vs_sink() || !e || e->stage != DMSH_VK_STAGE_VS || !w || !*w || !nb || *nb < 20 || (*nb & 3u) != 0) return;
+    size_t on = 0; int moved = 0; char e2[160] = "";
+    uint32_t *o = vka_spv_vs_sink(*w, *nb / 4, &on, &moved, e2, sizeof e2);
+    if (o) {
+        free(*w); *w = o; *nb = on * 4;
+        vka_hotfix_note_vs_sink(moved);
+        static _Atomic int hit_n;
+        int k = atomic_fetch_add(&hit_n, 1) + 1;
+        if (k <= 8 || (k & (k - 1)) == 0)
+            VLOG("vs_sink: vertex shader %016llx sunk %d ops (DM_VK_VS_SINK=1, #%d)", (unsigned long long)e->key, moved, k);
+    } else if (e2[0]) {
+        static _Atomic int err_n;
+        if (atomic_fetch_add(&err_n, 1) < 8)
+            VRED("vs_sink: vertex shader %016llx failed (%s)", (unsigned long long)e->key, e2);
+    }
+}
 static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
     // Refuse only modules declaring Int64ImageEXT. Ordinary modules and buffer
@@ -730,6 +758,7 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
         else if (e2[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("pixel shader %016llx: per-primitive inputs not made flat (%s): its pipelines are refused", (unsigned long long)e->key, e2); }
     }
     if (w) gmem_replay_vs(L, e, &w, nb);
+    if (w) vs_sink_pass(e, &w, nb);
     if (w) fp16_relaxed_pass(e, &w, nb);
     return w;
 }
@@ -1128,6 +1157,8 @@ static vka_shader *make_new(const vka_shlib *L, uint64_t key, int private_parent
                 s->chash = fnv("fp16_v1", 7, s->chash);
                 s->chash = fnv(&mb, 1, s->chash);
             }
+            if (vka_shader_vs_sink() > 0 && e->stage == DMSH_VK_STAGE_VS)
+                s->chash = fnv("vssink_v1", 9, s->chash);
         }
         why = refusal(L, e);
         const dmsh_vk_module *m = why ? NULL : vka_shlib_module(L, e, DMSH_VK_MOD_BASE);
@@ -1255,6 +1286,8 @@ uint64_t vka_shader_content(uint64_t key) {
             h = fnv("fp16_v1", 7, h);
             h = fnv(&mb, 1, h);
         }
+        if (vka_shader_vs_sink() > 0 && e->stage == DMSH_VK_STAGE_VS)
+            h = fnv("vssink_v1", 9, h);
     }
     return h;
 }

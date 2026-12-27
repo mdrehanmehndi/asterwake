@@ -71,3 +71,6 @@ uint32_t *vka_spv_i64_ptr(const uint32_t *w, size_t nw, size_t *out_nw, int *sit
 // buffer-address conversions, integer ops, and IDs already decorated RelaxedPrecision. Returns malloc'd copy (*out_nw words, *ops_promoted count), or NULL with err empty
 // when no ops qualify, or NULL with err set on invalid input.
 uint32_t *vka_spv_fp16_relaxed(const uint32_t *w, size_t nw, size_t *out_nw, int *ops_promoted, char *err, size_t errn);
+// Lossless intra-basic-block load-sinking for vertex shaders (DM_VK_VS_SINK, vka_spvpatch.c). Moves side-effect-free Uniform (and NonWritable StorageBuffer)
+// OpLoad and feeding OpAccessChain/OpInBoundsAccessChain closer to their first use inside the same basic block. Preserves exact word count & ID bound.
+uint32_t *vka_spv_vs_sink(const uint32_t *w, size_t nw, size_t *out_nw, int *ops_moved, char *err, size_t errn);

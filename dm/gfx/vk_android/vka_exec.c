@@ -2419,7 +2419,7 @@ enum { MEMU_STOP_BARRIER, MEMU_STOP_UB, MEMU_STOP_RT, MEMU_STOP_DISPATCH, MEMU_S
 static uint64_t g_memu_stop[MEMU_STOP_N];
 static int memu_cross(void) { return VKA_ENV("DM_VK_MESH_EMU_BAR", 1) && VKA_ENV("DM_VK_BAR_KEEP", 1); }
 static int memu_ccross(void) { return VKA_ENV("DM_VK_MESH_EMU_COND", 1) != 0; }
-static int memu_cross_sig(void) { return VKA_ENV("DM_VK_MEMU_CROSS_SIG", 1) != 0; }
+static int memu_cross_sig(void) { return VKA_ENV("DM_VK_BAR_CS_OPT", 0) && VKA_ENV("DM_VK_MEMU_CROSS_SIG", 0); }
 static int memu_same_rt(const void *a) { return memu_ccross() && vka_pass_keep() && S.has_rt && vka_rt_same((const p_set_rt *)a, 1, &S.rt, S.has_rt); }
 static int memu_stop_kind(uint32_t op) {
     switch (op) {

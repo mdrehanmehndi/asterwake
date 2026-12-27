@@ -411,7 +411,7 @@ static int init_once(void) {
     V.descriptor_join = VKA_ENV("DM_VK_IMG_SAMP_MEMO", 0);
     V.ub_join = VKA_ENV("DM_VK_UB_JOIN", 0);
     V.ub_shadows = VKA_ENV("DM_VK_UB_SHADOWS", 0);
-    V.replay_hot = VKA_ENV("DM_VK_REPLAY_HOT", 0);
+    V.replay_hot = VKA_ENV("DM_VK_REPLAY_HOT", 1);
     V.tf_gs = VKA_ENV("DM_VK_TF_GS", 1);
     V.tf_indexed = VKA_ENV("DM_VK_TF_INDEXED", 1);
     if (vka_driver_tag()) {   // adrenotools hands back the system's driver when the custom one does not load (vka_driverpath.h): say so where the player's log shows it

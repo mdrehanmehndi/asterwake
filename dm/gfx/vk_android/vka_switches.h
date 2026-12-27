@@ -74,7 +74,8 @@
     X(DM_VK_BANDS,               1, live, tex, "", 0, "0: a tracked block-linear 2D texture whose storage the CPU wrote is re-uploaded whole instead of only the...") \
     X(DM_VK_BAR_KEEP,            1, live, sync, "", 0, "1: a game barrier inside an open draw pass is taken inside the pass when no draw of the pass wrote memory...") \
     X(DM_VK_BAR_NARROW,          1, live, sync, "", 0, "0: records every game barrier outside a draw pass as a full barrier at once, as before 2026-11-10; default 1:...") \
-    X(DM_VK_BAR_NARROW_CS,       1, live, sync, "", 0, "1: preserve compute-only barrier tracking across pure COMPUTE->COMPUTE/INDIRECT barriers (e.g. memu_bar(0))") \
+    X(DM_VK_BAR_CS_OPT,          0, live, sync, "", 0, "0: safe default (disable cs_kept + OP_SIGNAL_EVENT look-ahead from HF#5); 1: enable HF#5 compute-barrier optimizations") \
+    X(DM_VK_BAR_NARROW_CS,       0, live, sync, "", 0, "1 (with DM_VK_BAR_CS_OPT=1): preserve compute-only barrier tracking across pure COMPUTE->COMPUTE/INDIRECT barriers") \
     X(DM_VK_BC_RT,               1, live, draw, "", 0, "0: a block-compressed texture drawn into through an uncompressed view of its blocks (a GPU block encoder) is...") \
     X(DM_VK_BIGIMG_MB,           64.0, live, tex, "", 0, "=<MiB>: logs a large image: line (texture serial, size, format, flags, pool) for each image whose memory is...") \
     X(DM_VK_BIND_LOG,            VKS_AT_USE, live, draw, "", 0, "=<hex key>[,…]: logs the binding records of those compute shaders' dispatches (the first 12 in all): each...") \
@@ -298,7 +299,7 @@
     X(DM_VK_MESH_EMU_RESET,      1, restart, shader, "", 0, "0: mesh draws through compute hand out their arena across the whole submission, as before 2026-11-23; with 1...") \
     X(DM_VK_MESH_EMU_SEARCH,     0, live, shader, "", 0, "0: each mesh workgroup through compute finds its task in all 17 steps of the binary search, as before...") \
     X(DM_VK_MEMU_PACK64,         1, restart, shader, "", 0, "1: pack two 32-lane compute-mesh workgroups into one 64-lane workgroup when static LDS fits (A750 wave packing)") \
-    X(DM_VK_MEMU_CROSS_SIG,      1, live, draw, "", 0, "1: let mesh look-ahead step past OP_SIGNAL_EVENT (still CPU-only in rc_block_ok)") \
+    X(DM_VK_MEMU_CROSS_SIG,      0, live, draw, "", 0, "1 (with DM_VK_BAR_CS_OPT=1): let mesh look-ahead step past OP_SIGNAL_EVENT (still CPU-only in rc_block_ok)") \
     X(DM_VK_MEMU_PACK64_MAX_LDS, 12288, restart, shader, "", 0, "=<bytes>: max static Workgroup LDS bytes per logical 32-lane mesh workgroup eligible for DM_VK_MEMU_PACK64 (default 12288)") \
     X(DM_VK_MESH_EMU_SOA,        0, live, shader, "", 0, "0: the mesh draws through compute write their vertices vertex-major (word w of vertex v at v x words + w), as...") \
     X(DM_VK_MESH_EMU_START_MB,   16, live, shader, "", 0, "=<MiB>: the least arena a submission's mesh draws through compute get, the size every arena had at the start...") \
@@ -418,7 +419,7 @@
     X(DM_VK_PSO_PREP_MIN_AVAIL_MB, 1024, restart, pso, "", 0, "Stop boot pipeline preparation below this many MiB of available memory. Zero disables the floor.") \
     X(DM_VK_PSO_SLOTS,           VKS_AT_USE, live, pso, "", 0, "=<n>: background pipeline compiles that run at once at most; fewer while MemAvailable is under 2 GiB plus 512...") \
     X(DM_VK_PUSH_DEDUP,          1, live, draw, "", 0, "0: a push descriptor update equal to the last one of its bind point is pushed again instead of skipped") \
-    X(DM_VK_PUSH_DELTA,          0, live, draw, "", 0, "1: push descriptor updates write only the descriptors that changed since the last push of the same set; off...") \
+    X(DM_VK_PUSH_DELTA,          1, live, draw, "", 0, "1: push descriptor updates write only the descriptors that changed since the last push of the same set; 0 off") \
     X(DM_VK_QS_TRACE,            VKS_AT_USE, restart, sync, "", 0, "=<n>: keeps the last n events of the GPU-wait scheduler and the submissions (each submission taken, park,...") \
     X(DM_VK_QUAD_IND,            1, live, sync, "", 0, "0: converts non-indexed indirect QUADS draws (nvnCommandBufferDrawArraysIndirect) on compute before the...") \
     X(DM_VK_RAM_BUDGET_MB,       0, live, mem, "", 0, "=<MiB>: override the RAM saver's process budget at the next texture limit update. 0 uses the level's default.") \
@@ -443,7 +444,7 @@
     X(DM_VK_READTEXELS,          1, live, tex, "", 0, "0: the game's CPU texel reads (nvnTextureReadTexels) leave its destination unwritten, as before (vka_tex.c...") \
     X(DM_VK_RECREATE_DIAG,       0, live, tex, "", 1, "1: log first recreations of recent victims and a shadow swap estimate every ten seconds") \
     X(DM_VK_REMAP_SPV,           VKS_AT_USE, env, host, "", 0, "(read outside vk_android) =<pixel module .spv>:<map, 16 hex digits>: that module's inputs moved or made constant by vka_spv_input_remap...") \
-    X(DM_VK_REPLAY_HOT,          0, restart, draw, "", 0, "Use lock-free fence reads, larger descriptor memos and single-pass push comparisons.") \
+    X(DM_VK_REPLAY_HOT,          1, restart, draw, "", 0, "Use lock-free fence reads, larger descriptor memos and single-pass push comparisons.") \
     X(DM_VK_REPLAY_NICE,         -8, live, sync, "", 0, "=<nice>: the replay thread's priority, as the command encoder's and the completion thread's; 0 leaves it as...") \
     X(DM_VK_RESOLVE_FIT,         1, live, tex, "", 0, "Fit color resolves to both image rectangles and mip extents") \
     X(DM_VK_REUP_LOG,            0, live, tex, "64", 0, "=<n>: the first n re-uploads of tracked images whose pages the CPU wrote, one reup log: line each: the image,...") \
@@ -531,8 +532,9 @@
     X(DM_VK_UB_PEEK,             VKS_AT_USE, restart, draw, "", 0, "=<hex key>[,…]: logs the uniform buffers (constant buffers) those shaders' draws and dispatches bind from...") \
     X(DM_VK_UB_PEEK_AT,          VKS_AT_USE, live, draw, "", 0, "=<word>[,<word>…]: with DM_VK_UB_PEEK, the first of the 16 words each line shows (default 0); a list (at most...") \
     X(DM_VK_UB_SHADOWS,          0, restart, draw, "", 0, "Reuse up to eight uniform buffer shadows until their contents change.") \
-    X(DM_VK_VRS,                 0, live, draw, "", 0, "0 off; 1=2x2 on ground-mist ray-march; 2=mist 2x2 + main 1280x720 opaque 2x1; 3=mist 2x2 + main 1280x720 opaque 2x2 (HUD/shadows stay 1x1)") \
+    X(DM_VK_VRS,                 1, live, draw, "", 0, "0 off; 1=2x2 on ground-mist ray-march (safe default); 2=mist 2x2 + main 1280x720 opaque 2x1; 3=mist 2x2 + main 1280x720 opaque 2x2") \
     X(DM_VK_VRS_EXT,             1, restart, dev, "", 0, "0: do not enable VK_KHR_fragment_shading_rate") \
+    X(DM_VK_VS_SINK,             0, restart, shader, "", 0, "1: lossless intra-BB Uniform/RO-SSBO load-sinking on vertex shaders (isolated pipeline cache)") \
     X(DM_VK_UNPLACE_ASYNC,        0, restart, mem, "", 0, "1: the give-back worker waits for the GPU fence, then returns detached heap/alias pool pages to anonymous memory; also puts the exported alias ahead of a driver's placed maps when it works (vka_dev.c)") \
     X(DM_VK_UNPLACE_REMAP,       0, live, mem, "", 0, "1: giving back a memory pool maps its Vulkan memory again where the driver likes before moving the anonymous...") \
     X(DM_VK_UNPLACE_SPARSE,      0, live, mem, "", 0, "Copy back only populated pages when returning pool memory.") \

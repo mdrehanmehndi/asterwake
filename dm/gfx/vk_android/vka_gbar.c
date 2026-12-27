@@ -63,7 +63,7 @@ static void VKAPI_CALL g_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStag
         for (uint32_t k = 0; k < nm && !full; k++) full = (m[k].srcAccessMask & VK_ACCESS_MEMORY_WRITE_BIT) && (m[k].dstAccessMask & (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     int cs_only = !full && !nb && !ni && s == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
                   !(d & ~(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
-    if (cs_only && VKA_ENV("DM_VK_BAR_NARROW_CS", 1) && cb && cb == atomic_load_explicit(&g_tcb, memory_order_relaxed) &&
+    if (cs_only && VKA_ENV("DM_VK_BAR_CS_OPT", 0) && VKA_ENV("DM_VK_BAR_NARROW_CS", 0) && cb && cb == atomic_load_explicit(&g_tcb, memory_order_relaxed) &&
         !G.pend && G.since != VKGB_OTHER) {
         g_gb_cs_kept++;
         pre(cb, VKGB_C_STATE);

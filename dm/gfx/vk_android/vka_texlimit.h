@@ -113,10 +113,14 @@ static inline int vktl_saver_keep_frames(int frames) { return frames > VKTL_WS_F
 enum { VKTL_GONE_BITS = 12, VKTL_GONE_N = 1 << VKTL_GONE_BITS, VKTL_SHIELD_WINDOW = 1800 };   // (the gone table and window: "Images the saver evicted" below)
 // The shared prune checks fences, references and pool slots separately.
 // recurs: the image was made again soon after the saver evicted its texture (vktl_gone_* below); it is a candidate only once unused for VKTL_SHIELD_WINDOW frames
+static inline int vktl_saver_candidate_win(uint64_t keep_frames, uint64_t cur_frame, uint64_t last_frame, uint64_t bytes,
+                                          int holds, int gpu_owned, int is_video, int recurs, uint64_t shield_win) {
+    uint64_t keep = recurs && keep_frames < shield_win ? shield_win : keep_frames;
+    return bytes && !holds && !gpu_owned && !is_video && !vktl_skip_keep(keep, cur_frame, last_frame);
+}
 static inline int vktl_saver_candidate(uint64_t keep_frames, uint64_t cur_frame, uint64_t last_frame, uint64_t bytes,
                                       int holds, int gpu_owned, int is_video, int recurs) {
-    uint64_t keep = recurs && keep_frames < VKTL_SHIELD_WINDOW ? VKTL_SHIELD_WINDOW : keep_frames;
-    return bytes && !holds && !gpu_owned && !is_video && !vktl_skip_keep(keep, cur_frame, last_frame);
+    return vktl_saver_candidate_win(keep_frames, cur_frame, last_frame, bytes, holds, gpu_owned, is_video, recurs, VKTL_SHIELD_WINDOW);
 }
 // Images the saver evicted that come back (vka_tex.c saver_recurs, g_saver_gone). With a short keep (DM_VK_RAM_SAVER_KEEP_FRAMES 60-90) the saver evicted textures the scene reads every few
 // seconds, and each came back with fresh memory and a new upload: Ocarina of Time's route (Strong, 2026-12-09) made 6,168 large images again, 70 GB, and frames of 100 ms or more

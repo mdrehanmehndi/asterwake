@@ -274,10 +274,12 @@ static void pc_map_prefetch(void) {
     pc_prefetch(g_pc_compute, g_pc_compute_len);
 }
 static const char *pcache_gen_str(int sysmem) {
-    static char buf[32];
-    int m = vka_shader_fp16_mode();
-    if (m <= 0) return vka_pcache_gen(sysmem);
-    snprintf(buf, sizeof buf, "%s-fp16m%d", vka_pcache_gen(sysmem), m);
+    static char buf[48];
+    int m = vka_shader_fp16_mode(), vs = vka_shader_vs_sink();
+    if (m <= 0 && vs <= 0) return vka_pcache_gen(sysmem);
+    if (m > 0 && vs > 0) snprintf(buf, sizeof buf, "%s-fp16m%d-vssink1", vka_pcache_gen(sysmem), m);
+    else if (m > 0) snprintf(buf, sizeof buf, "%s-fp16m%d", vka_pcache_gen(sysmem), m);
+    else snprintf(buf, sizeof buf, "%s-vssink1", vka_pcache_gen(sysmem));
     return buf;
 }
 static void pc_open_once(void) {

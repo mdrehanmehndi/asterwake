@@ -2219,3 +2219,221 @@ fail:
     return NULL;
 #undef FAIL
 }
+
+// ---------- Vertex-shader intra-basic-block load-sinking (DM_VK_VS_SINK, vka_spv_vs_sink) ----------
+// Ports ~/oot_parallel_audit_4/test_sink_loads.py: moves side-effect-free (non-volatile) OpLoad from
+// Uniform (SC=2) or NonWritable StorageBuffer (SC=12), and then feeding OpAccessChain/OpInBoundsAccessChain,
+// closer to their first use within the same basic block. Exact same word count & ID bound.
+static int vs_sink_no_result(uint32_t op) {
+    switch (op) {
+    case 0: case 8: case 62: case 63: case 64: case 99:
+    case 218: case 219: case 224: case 225: case 228:
+    case 246: case 247: case 248: case 249: case 250: case 251: case 252: case 253: case 254: case 255:
+    case 317: case 4416: case 5294: case 5295: case 5380:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int vs_sink_block_end(uint32_t op) {
+    switch (op) {
+    case 246: case 247: case 249: case 250: case 251: case 252: case 253: case 254: case 255: case 4416:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int vs_sink_mem_barrier(uint32_t op) {
+    if (op >= 227 && op <= 244) return 1;
+    switch (op) {
+    case 57: case 63: case 64: case 99: case 224: case 225:
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int vs_sink_is_lit(uint32_t op, uint32_t t) {
+    if (op == 8 || op == 54 || op == 317) return 1;
+    if ((op == 12 || op == 342 || op == 99) && t == 4) return 1;
+    if ((op == 61 || op == 81) && t >= 4) return 1;
+    if ((op == 62 || op == 63) && t >= 3) return 1;
+    if (op == 246 && t >= 3) return 1;
+    if (op == 247 && t >= 2) return 1;
+    if ((op == 79 || op == 82) && t >= 5) return 1;
+    if (op == 250 && t >= 4) return 1;
+    if (op == 251 && t >= 3 && (t & 1u)) return 1;
+    if ((op == 87 || op == 88 || op == 91 || op == 92 || op == 95 || op == 98) && t == 5) return 1;
+    if ((op == 89 || op == 90 || op == 93 || op == 94 || op == 96 || op == 97) && t == 6) return 1;
+    if (op >= 349 && op <= 364 && t == 4) return 1;
+    return 0;
+}
+static int vs_sink_uses_id(const uint32_t *ins, uint32_t len, uint32_t target) {
+    uint32_t op = ins[0] & 0xffffu;
+    if (op == 54 || op == 55) return 0;
+    uint32_t start = vs_sink_no_result(op) ? 1u : 3u;
+    for (uint32_t t = start; t < len; t++) {
+        if (!vs_sink_is_lit(op, t) && ins[t] == target) return 1;
+    }
+    return 0;
+}
+static uint32_t vs_sink_root_of(uint32_t id, uint32_t bound, const uint32_t *var_sc, const uint32_t *root) {
+    if (id < bound && var_sc[id]) return id;
+    if (id < bound && root[id]) return root[id];
+    return 0;
+}
+typedef struct { uint32_t off, len; } vs_insn_t;
+
+uint32_t *vka_spv_vs_sink(const uint32_t *w, size_t nw, size_t *out_nw, int *ops_moved, char *err, size_t errn) {
+#define FAIL(...) do { if (err && errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    if (out_nw) *out_nw = 0;
+    if (ops_moved) *ops_moved = 0;
+    if (err && errn) err[0] = 0;
+    if (!w || nw < 5 || w[0] != 0x07230203u) { if (err && errn) snprintf(err, errn, "not SPIR-V"); return NULL; }
+    uint32_t bound = w[3];
+    if (!bound || bound > (1u << 22)) { if (err && errn) snprintf(err, errn, "bad SPIR-V id bound"); return NULL; }
+
+    uint32_t *var_sc = NULL, *ptee = NULL, *root = NULL, *out = NULL;
+    uint8_t *nw_var = NULL, *nw_struct = NULL;
+    vs_insn_t *insns = NULL;
+    size_t n_ins = 0, cap_ins = 0, first_fn = SIZE_MAX;
+
+    if (!(var_sc = calloc(bound, 4)) || !(ptee = calloc(bound, 4)) || !(root = calloc(bound, 4)) ||
+        !(nw_var = calloc(bound, 1)) || !(nw_struct = calloc(bound, 1))) FAIL("out of memory");
+
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (op == OpFunction && first_fn == SIZE_MAX) first_fn = n_ins;
+        if (first_fn == SIZE_MAX) {
+            if (op == OpTypePointer && len >= 4 && w[i + 1] < bound) ptee[w[i + 1]] = w[i + 3];
+            else if (op == OpDecorate && len >= 3 && w[i + 2] == 24u /*NonWritable*/ && w[i + 1] < bound) nw_var[w[i + 1]] = 1;
+            else if (op == OpMemberDecorate && len >= 4 && w[i + 3] == 24u && w[i + 2] == 0u && w[i + 1] < bound) nw_struct[w[i + 1]] = 1;
+            else if (op == OpVariable && len >= 4 && w[i + 2] < bound) {
+                var_sc[w[i + 2]] = w[i + 3] ? w[i + 3] : ~0u;
+                uint32_t pe = (w[i + 1] < bound) ? ptee[w[i + 1]] : 0;
+                if (pe < bound && nw_struct[pe]) nw_var[w[i + 2]] = 1;
+            }
+        } else {
+            if ((op == OpAccessChain || op == OpInBoundsAccessChain || op == 67u /*OpPtrAccessChain*/ || op == 70u /*OpCopyObject*/) &&
+                len >= 4 && w[i + 2] < bound && w[i + 3] < bound) {
+                uint32_t r = vs_sink_root_of(w[i + 3], bound, var_sc, root);
+                if (r) root[w[i + 2]] = r;
+            }
+        }
+        if (n_ins == cap_ins) {
+            size_t nc = cap_ins ? cap_ins * 2 : 1024;
+            vs_insn_t *p = realloc(insns, nc * sizeof *p);
+            if (!p) FAIL("out of memory");
+            insns = p; cap_ins = nc;
+        }
+        insns[n_ins++] = (vs_insn_t){(uint32_t)i, len};
+        i += len;
+    }
+
+    if (first_fn == SIZE_MAX) {
+        free(var_sc); free(ptee); free(root); free(nw_var); free(nw_struct); free(insns);
+        return NULL;
+    }
+
+    int total_moved = 0;
+    size_t idx = first_fn;
+    while (idx < n_ins) {
+        uint32_t op0 = w[insns[idx].off] & 0xffffu;
+        if (op0 != 248u /*OpLabel*/) { idx++; continue; }
+        size_t b_start = idx, b_end = idx + 1;
+        while (b_end < n_ins) {
+            uint32_t op = w[insns[b_end].off] & 0xffffu;
+            if (op == 248u || op == 54u || op == 55u || op == 56u) break;
+            b_end++;
+        }
+        size_t blen = b_end - b_start;
+        if (blen > 2) {
+            // Pass 1: sink Uniform / NonWritable-SSBO OpLoad bottom-up
+            for (size_t scan = blen; scan-- > 0;) {
+                vs_insn_t cur = insns[b_start + scan];
+                const uint32_t *ins = w + cur.off;
+                uint32_t op = ins[0] & 0xffffu;
+                if (op != OpLoad || cur.len < 4) continue;
+                if (cur.len >= 5 && (ins[4] & 1u)) continue; // volatile
+                uint32_t r = vs_sink_root_of(ins[3], bound, var_sc, root);
+                if (!r) continue;
+                uint32_t sc = var_sc[r];
+                int ok = (sc == 2u /*Uniform*/) || (sc == 12u /*StorageBuffer*/ && nw_var[r]);
+                if (!ok) continue;
+                uint32_t res = ins[2];
+                size_t tgt = blen - 1;
+                for (size_t k = scan + 1; k < blen; k++) {
+                    const uint32_t *y = w + insns[b_start + k].off;
+                    uint32_t ylen = insns[b_start + k].len;
+                    uint32_t yop = y[0] & 0xffffu;
+                    if (vs_sink_uses_id(y, ylen, res)) { tgt = k; break; }
+                    if (vs_sink_block_end(yop)) { tgt = k; break; }
+                    if (sc == 12u && vs_sink_mem_barrier(yop)) { tgt = k; break; }
+                    if (sc == 12u && yop == 62u /*OpStore*/ && ylen >= 2) {
+                        uint32_t wr = vs_sink_root_of(y[1], bound, var_sc, root);
+                        uint32_t wsc = wr ? var_sc[wr] : ~0u;
+                        if (wsc == 12u || wsc == 5349u || wsc == ~0u) { tgt = k; break; }
+                    }
+                }
+                if (tgt > scan + 1) {
+                    size_t dst = tgt - 1;
+                    memmove(&insns[b_start + scan], &insns[b_start + scan + 1], (dst - scan) * sizeof *insns);
+                    insns[b_start + dst] = cur;
+                    total_moved++;
+                }
+            }
+            // Pass 2: sink feeding OpAccessChain / OpInBoundsAccessChain bottom-up
+            for (size_t scan = blen; scan-- > 0;) {
+                vs_insn_t cur = insns[b_start + scan];
+                const uint32_t *ins = w + cur.off;
+                uint32_t op = ins[0] & 0xffffu;
+                if ((op != OpAccessChain && op != OpInBoundsAccessChain) || cur.len < 4) continue;
+                uint32_t r = vs_sink_root_of(ins[3], bound, var_sc, root);
+                if (!r) continue;
+                uint32_t sc = var_sc[r];
+                if (sc != 2u && !(sc == 12u && nw_var[r])) continue;
+                uint32_t res = ins[2];
+                size_t tgt = blen;
+                for (size_t k = scan + 1; k < blen; k++) {
+                    const uint32_t *y = w + insns[b_start + k].off;
+                    uint32_t ylen = insns[b_start + k].len;
+                    uint32_t yop = y[0] & 0xffffu;
+                    if (vs_sink_uses_id(y, ylen, res)) { tgt = k; break; }
+                    if (vs_sink_block_end(yop)) { tgt = k; break; }
+                }
+                if (tgt < blen && tgt > scan + 1) {
+                    size_t dst = tgt - 1;
+                    memmove(&insns[b_start + scan], &insns[b_start + scan + 1], (dst - scan) * sizeof *insns);
+                    insns[b_start + dst] = cur;
+                    total_moved++;
+                }
+            }
+        }
+        idx = b_end;
+    }
+
+    if (!total_moved) {
+        free(var_sc); free(ptee); free(root); free(nw_var); free(nw_struct); free(insns);
+        return NULL;
+    }
+
+    if (!(out = malloc(nw * 4))) FAIL("out of memory");
+    memcpy(out, w, 5 * 4);
+    size_t pos = 5;
+    for (size_t i = 0; i < n_ins; i++) {
+        memcpy(out + pos, w + insns[i].off, (size_t)insns[i].len * 4);
+        pos += insns[i].len;
+    }
+    if (pos != nw) FAIL("word count mismatch");
+
+    free(var_sc); free(ptee); free(root); free(nw_var); free(nw_struct); free(insns);
+    if (out_nw) *out_nw = nw;
+    if (ops_moved) *ops_moved = total_moved;
+    return out;
+fail:
+    free(var_sc); free(ptee); free(root); free(nw_var); free(nw_struct); free(insns); free(out);
+    if (out_nw) *out_nw = 0;
+    if (ops_moved) *ops_moved = 0;
+    return NULL;
+#undef FAIL
+}
