@@ -148,6 +148,7 @@
     X(DM_VK_FIRST_EDGES_AFTER_UPLOAD, 0, restart, tex, "", 0, "1: hash edges after the first tracked compressed texture upload") \
     X(DM_VK_FOUT_COMPS,          1, live, shader, "", 0, "0: pixel shaders' colour outputs write every component of their targets, as before, instead of only the...") \
     X(DM_VK_FOUT_RETYPE,         1, live, draw, "", 0, "=0: a pixel shader's float output into a UINT / SINT attachment is not retyped (vka_spv_fout_retype); that...") \
+    X(DM_VK_FS_FP16,             0, restart, shader, "", 0, "0: off; 1: RelaxedPrecision FP16 on safe FS ALU (skips fs_nan_zero); 2: mode 1 + volume_fog CS (isolated pipeline cache)") \
     X(DM_VK_FRAME_RATE,          1, live, present, "", 0, "0: the window is not given the game's frame rate (ANativeWindow_setFrameRate, held by DM_VK_FRAME_RATE_HOLD);...") \
     X(DM_VK_FRAME_RATE_HOLD,     5000, live, present, "", 0, "=<ms>: the window's frame rate is the highest the game used in that time: up at once, down only after the...") \
     X(DM_VK_FSR,                 0, live, present, "", 0, "1: the picture is scaled up to the window with AMD FidelityFX Super Resolution 1 (EASU, then RCAS sharpening;...") \

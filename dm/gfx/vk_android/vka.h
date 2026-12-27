@@ -643,6 +643,7 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key);
 int vka_prepare_source_pair(uint64_t vertex, uint64_t fragment);
 const char *vka_shader_lib_path(void);   // the library file loaded ("" before or without one): this version's, or an older one of the same ABI or of a compatible older one (vka_abi_compat.h)
 uint64_t vka_shader_lib_id(void);        // the library played, as a hash of its header (loaded first if needed); 0 = none (the pipeline cache file's stamp, vka_pso.c)
+int vka_shader_fp16_mode(void);          // DM_VK_FS_FP16 (0, 1, or 2; read once, folded into pipeline cache file name & stamp hash)
 #include "vka_pckeep.h"
 uint64_t vka_shader_content(uint64_t key);           // key's entry in the game's library as a hash of its bytes (vka_shlib_entry_hash), 0 = not there (the cache stamp, vka_pckeep.h)
 vka_pck_ent *vka_shader_made(size_t *n);             // the game library's shaders this run made, with their entry hashes (malloc'd; the cache stamp)

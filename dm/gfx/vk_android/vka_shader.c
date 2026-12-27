@@ -243,6 +243,40 @@ static int lib_ready(void) {
 // changed compares the shaders the stamp lists (vka_pckeep.h vka_pck_decide, by vka_shader_content) instead of reading the file as the same library's, so the pipelines of
 // layer entries rebuilt since are counted stale. A layer mapped while the game runs does not change the run's stamp
 static uint64_t fnv(const void *p, size_t n, uint64_t h) { const uint8_t *b = p; for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 1099511628211ull; return h; }
+static _Atomic int g_fp16_mode = -1;
+int vka_shader_fp16_mode(void) {
+    int cur = atomic_load_explicit(&g_fp16_mode, memory_order_relaxed);
+    if (cur >= 0) return cur;
+    const char *e = getenv("DM_VK_FS_FP16");
+    int m = e ? atoi(e) : 0;
+    if (m < 0) m = 0;
+    if (m > 2) m = 2;
+    atomic_store_explicit(&g_fp16_mode, m, memory_order_relaxed);
+    return m;
+}
+static int fp16_is_volume_fog_cs(uint64_t key) {
+    switch (key) {
+    case 0x5b2bb0924ecc403bull: // froxel integration
+    case 0x9ed48d1011f1b48bull: // froxel in-scatter (primary)
+    case 0x2503f644249ad387ull: // froxel in-scatter variant
+    case 0x6b65ea05fc1e816cull: // froxel in-scatter variant
+    case 0xf2e5a4e0899b3013ull: // froxel in-scatter variant
+    case 0x109fc917f6f88db5ull: // froxel in-scatter variant
+    case 0x2445e600f3887bc2ull: // froxel in-scatter variant
+    case 0x3044d7555ebdd427ull: // froxel in-scatter variant
+    case 0xf01717f643536e86ull: // froxel in-scatter variant
+    case 0xb78bb1280606e796ull: // froxel sibling
+        return 1;
+    default:
+        return 0;
+    }
+}
+static int fp16_stage_targeted(uint64_t key, uint32_t stage, int mode) {
+    if (mode <= 0) return 0;
+    if (stage == DMSH_VK_STAGE_FS) return 1;
+    if (mode >= 2 && stage == DMSH_VK_STAGE_CS && fp16_is_volume_fog_cs(key)) return 1;
+    return 0;
+}
 uint64_t vka_shader_lib_id(void) {
     pthread_mutex_lock(&g_mu);   // (lib_load and layer_map change g_lib and the layer under g_mu)
     uint64_t h = 0;
@@ -251,6 +285,12 @@ uint64_t vka_shader_lib_id(void) {
         vka_lyh *LH = g_lib_empty ? vka_ly_get(&g_ly) : NULL;
         if (LH) { const vka_shlib *LY = LH->obj; h = fnv("layer", 5, h); h = fnv(LY->h, sizeof *LY->h, h); }
         vka_ly_put(&g_ly, LH);
+        int fm = vka_shader_fp16_mode();
+        if (fm > 0) {
+            uint8_t mb = (uint8_t)fm;
+            h = fnv("fp16_v1", 7, h);
+            h = fnv(&mb, 1, h);
+        }
         if (!h) h = 1;
     }
     pthread_mutex_unlock(&g_mu);
@@ -642,6 +682,35 @@ static void fs_nan_zero(uint64_t key, uint32_t **w, size_t *nb) {
 // A library module's words. With the mesh draws drawn through compute (V.memu, vka_memu.c), a pixel shader of per-primitive inputs is only ever drawn behind the generated
 // vertex shader: every module of it is made from its words with those inputs flat (vka_memu_fs_flat), so the variants and retypes made from them are too. A pixel shader the
 // profile names in fs_nan_zero has its colour outputs made finite here for the same reason (fs_nan_zero)
+// RelaxedPrecision FP16 promotion (DM_VK_FS_FP16=1: safe FS ALU, skipping fs_nan_zero; =2: + verified volume_fog CS).
+static void fp16_relaxed_pass(const dmsh_vk_entry *e, uint32_t **w, size_t *nb) {
+    int fm = vka_shader_fp16_mode();
+    if (fm <= 0 || !e || !w || !*w || !nb || *nb < 20 || (*nb & 3u) != 0) return;
+    if (!fp16_stage_targeted(e->key, e->stage, fm)) return;
+    if (e->stage == DMSH_VK_STAGE_FS && fs_nan_zero_key(e->key)) {
+        vka_hotfix_note_fp16_skip_nan();
+        static _Atomic int sk_n;
+        if (atomic_fetch_add(&sk_n, 1) < 8)
+            VLOG("fp16: skipped fs_nan_zero fragment shader %016llx (DM_VK_FS_FP16=%d)", (unsigned long long)e->key, fm);
+        return;
+    }
+    size_t on = 0; int ops = 0; char e2[160] = "";
+    uint32_t *o = vka_spv_fp16_relaxed(*w, *nb / 4, &on, &ops, e2, sizeof e2);
+    if (o) {
+        free(*w); *w = o; *nb = on * 4;
+        vka_hotfix_note_fp16(ops);
+        static _Atomic int hit_n;
+        int k = atomic_fetch_add(&hit_n, 1) + 1;
+        if (k <= 8 || (k & (k - 1)) == 0)
+            VLOG("fp16: %s shader %016llx promoted %d ops to RelaxedPrecision (#%d, DM_VK_FS_FP16=%d)",
+                 e->stage == DMSH_VK_STAGE_CS ? "compute" : "fragment", (unsigned long long)e->key, ops, k, fm);
+    } else if (e2[0]) {
+        vka_hotfix_note_fp16_err();
+        static _Atomic int err_n;
+        if (atomic_fetch_add(&err_n, 1) < 8)
+            VRED("fp16: shader %016llx RelaxedPrecision failed (%s)", (unsigned long long)e->key, e2);
+    }
+}
 static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, size_t *nb, char *err, size_t errn) {
     uint32_t *w = vka_shlib_spirv(L, m, nb, err, errn);
     // Refuse only modules declaring Int64ImageEXT. Ordinary modules and buffer
@@ -661,6 +730,7 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
         else if (e2[0]) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("pixel shader %016llx: per-primitive inputs not made flat (%s): its pipelines are refused", (unsigned long long)e->key, e2); }
     }
     if (w) gmem_replay_vs(L, e, &w, nb);
+    if (w) fp16_relaxed_pass(e, &w, nb);
     return w;
 }
 static VkShaderModule spv_module_(VkDevice dev, const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp, dmsh_vk_bind *legacy, dmsh_vk_entry *vin, int deferred) {
@@ -1049,7 +1119,16 @@ static vka_shader *make_new(const vka_shlib *L, uint64_t key, int private_parent
     if (!e) why = "not in the shader library";
     else {
         // Draws and capture use the corrected entry. The library hash still identifies the on-disk bytes.
-        s->e = vin ? vin : e; s->b = legacy ? legacy : binds; s->chash = private_parent ? 0 : vka_shlib_entry_hash(L, e);
+        s->e = vin ? vin : e; s->b = legacy ? legacy : binds;
+        s->chash = private_parent ? 0 : vka_shlib_entry_hash(L, e);
+        if (s->chash) {
+            int fm = vka_shader_fp16_mode();
+            if (fm > 0 && fp16_stage_targeted(e->key, e->stage, fm) && !(e->stage == DMSH_VK_STAGE_FS && fs_nan_zero_key(e->key))) {
+                uint8_t mb = (uint8_t)fm;
+                s->chash = fnv("fp16_v1", 7, s->chash);
+                s->chash = fnv(&mb, 1, s->chash);
+            }
+        }
         why = refusal(L, e);
         const dmsh_vk_module *m = why ? NULL : vka_shlib_module(L, e, DMSH_VK_MOD_BASE);
         if (!why && !m) why = "no base module";
@@ -1161,11 +1240,22 @@ int vka_prepare_source_pair(uint64_t vertex, uint64_t fragment) {
 uint64_t vka_shader_content(uint64_t key) {
     int ok = lib_ready();
     const dmsh_vk_entry *e = ok ? vka_shlib_find(&g_lib, key) : NULL;
-    if (e || !ok || !g_lib_empty) return e ? vka_shlib_entry_hash(&g_lib, e) : 0;
-    vka_lyh *LH = vka_ly_get(&g_ly); const vka_shlib *LY = LH ? LH->obj : NULL;
-    e = LY ? vka_shlib_find(LY, key) : NULL;
-    uint64_t h = e ? vka_shlib_entry_hash(LY, e) : 0;
-    vka_ly_put(&g_ly, LH);
+    uint64_t h = 0;
+    if (e || !ok || !g_lib_empty) h = e ? vka_shlib_entry_hash(&g_lib, e) : 0;
+    else {
+        vka_lyh *LH = vka_ly_get(&g_ly); const vka_shlib *LY = LH ? LH->obj : NULL;
+        e = LY ? vka_shlib_find(LY, key) : NULL;
+        h = e ? vka_shlib_entry_hash(LY, e) : 0;
+        vka_ly_put(&g_ly, LH);
+    }
+    if (h && e) {
+        int fm = vka_shader_fp16_mode();
+        if (fm > 0 && fp16_stage_targeted(e->key, e->stage, fm) && !(e->stage == DMSH_VK_STAGE_FS && fs_nan_zero_key(e->key))) {
+            uint8_t mb = (uint8_t)fm;
+            h = fnv("fp16_v1", 7, h);
+            h = fnv(&mb, 1, h);
+        }
+    }
     return h;
 }
 // The shaders of the game's library this run made (refused ones, instanced variants and those only a prediction with no pipeline in the cache made left out), and with no library the run-time layer's (vka_shader_content), with

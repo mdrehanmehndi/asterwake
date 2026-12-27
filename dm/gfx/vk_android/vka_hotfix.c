@@ -15,6 +15,10 @@ static _Atomic uint64_t g_occl_queries;
 static _Atomic uint64_t g_ndsr_hits;
 static _Atomic uint64_t g_gmem_vs_hits;
 static _Atomic uint64_t g_gmem_vs_sites;
+static _Atomic uint64_t g_fp16_mods;
+static _Atomic uint64_t g_fp16_ops;
+static _Atomic uint64_t g_fp16_errs;
+static _Atomic uint64_t g_fp16_skipped_nan;
 static _Atomic uint64_t g_sgsr2_evals;
 static _Atomic uint64_t g_sgsr2_depth_hits;
 static _Atomic uint64_t g_sgsr2_cam_resets;
@@ -64,6 +68,20 @@ void vka_hotfix_note_gmem_vs(int sites) {
     if (sites <= 0) return;
     atomic_fetch_add_explicit(&g_gmem_vs_hits, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_gmem_vs_sites, (uint64_t)sites, memory_order_relaxed);
+}
+
+void vka_hotfix_note_fp16(int ops) {
+    if (ops <= 0) return;
+    atomic_fetch_add_explicit(&g_fp16_mods, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_fp16_ops, (uint64_t)ops, memory_order_relaxed);
+}
+
+void vka_hotfix_note_fp16_skip_nan(void) {
+    atomic_fetch_add_explicit(&g_fp16_skipped_nan, 1, memory_order_relaxed);
+}
+
+void vka_hotfix_note_fp16_err(void) {
+    atomic_fetch_add_explicit(&g_fp16_errs, 1, memory_order_relaxed);
 }
 
 void vka_hotfix_note_sgsr2(int used_depth, int cam_reset) {
@@ -147,10 +165,14 @@ void vka_hotfix_stats_line(uint64_t frame) {
     uint64_t ndsr = atomic_load_explicit(&g_ndsr_hits, memory_order_relaxed);
     uint64_t gvs = atomic_load_explicit(&g_gmem_vs_hits, memory_order_relaxed);
     uint64_t gsites = atomic_load_explicit(&g_gmem_vs_sites, memory_order_relaxed);
+    uint64_t fp16m = atomic_load_explicit(&g_fp16_mods, memory_order_relaxed);
+    uint64_t fp16o = atomic_load_explicit(&g_fp16_ops, memory_order_relaxed);
+    uint64_t fp16e = atomic_load_explicit(&g_fp16_errs, memory_order_relaxed);
+    uint64_t fp16n = atomic_load_explicit(&g_fp16_skipped_nan, memory_order_relaxed);
     uint64_t sg2 = atomic_load_explicit(&g_sgsr2_evals, memory_order_relaxed);
     uint64_t sg2d = atomic_load_explicit(&g_sgsr2_depth_hits, memory_order_relaxed);
     uint64_t sg2r = atomic_load_explicit(&g_sgsr2_cam_resets, memory_order_relaxed);
-    VLOGQ(perf, "[probe0] frame=%llu mesh_draws=%llu mesh_batches=%llu render_pass_splits=%llu arena_bytes_peak=%llu occl_queries=%llu ndsr_intercept_hits=%llu gmem_vs=%llu gmem_sites=%llu sgsr2_evals=%llu sgsr2_depth=%llu sgsr2_resets=%llu",
+    VLOGQ(perf, "[probe0] frame=%llu mesh_draws=%llu mesh_batches=%llu render_pass_splits=%llu arena_bytes_peak=%llu occl_queries=%llu ndsr_intercept_hits=%llu gmem_vs=%llu gmem_sites=%llu fp16_mods=%llu fp16_ops=%llu fp16_errs=%llu fp16_skipped_nan=%llu sgsr2_evals=%llu sgsr2_depth=%llu sgsr2_resets=%llu",
           (unsigned long long)frame,
           (unsigned long long)vka_memu_n_draws,
           (unsigned long long)vka_memu_n_batches,
@@ -160,6 +182,10 @@ void vka_hotfix_stats_line(uint64_t frame) {
           (unsigned long long)ndsr,
           (unsigned long long)gvs,
           (unsigned long long)gsites,
+          (unsigned long long)fp16m,
+          (unsigned long long)fp16o,
+          (unsigned long long)fp16e,
+          (unsigned long long)fp16n,
           (unsigned long long)sg2,
           (unsigned long long)sg2d,
           (unsigned long long)sg2r);

@@ -273,13 +273,20 @@ static void pc_map_prefetch(void) {
     pc_prefetch(g_pc_map, g_pc_map_len);
     pc_prefetch(g_pc_compute, g_pc_compute_len);
 }
+static const char *pcache_gen_str(int sysmem) {
+    static char buf[32];
+    int m = vka_shader_fp16_mode();
+    if (m <= 0) return vka_pcache_gen(sysmem);
+    snprintf(buf, sizeof buf, "%s-fp16m%d", vka_pcache_gen(sysmem), m);
+    return buf;
+}
 static void pc_open_once(void) {
     const char *e = getenv("DM_VK_PCACHE"), *t = getenv("DM_TEMP"), *home = getenv("HOME");
     if ((e && !strcmp(e, "0")) || vka_fp_guest()) g_pc_path[0] = 0;
     else if (e && *e) snprintf(g_pc_path, sizeof g_pc_path, "%s", e);
     else if ((t && *t) || (home && *home)) {   // a custom driver (DM_VK_DRIVER) keeps its own file, so switching drivers leaves the system driver's cache alone
         const char *dt = vka_driver_tag(), *dir = t && *t ? t : home;
-        vka_pcache_name(g_pc_path, sizeof g_pc_path, dir, dt, vka_pcache_gen(V.sysmem_cache));
+        vka_pcache_name(g_pc_path, sizeof g_pc_path, dir, dt, pcache_gen_str(V.sysmem_cache));
         char old[1024], olds[1100]; vka_pcache_name(old, sizeof old, dir, dt, "");   // the generation before: never read again
         snprintf(olds, sizeof olds, "%s.lib", old);
         if (!unlink(old)) VLOGQ(pso, "pipeline cache %s of the generation before " VKA_PCACHE_GEN " (compiled with the game's FPCR) removed", old);
@@ -350,7 +357,7 @@ static void pc_open_once(void) {
     if (data) vka_cache_drop_file(g_pc_path);
     if (r && n) { ci.initialDataSize = 0; ci.pInitialData = NULL; r = vk.vkCreatePipelineCache(V.dev, &ci, NULL, &g_pc); vka_pck_free(&g_pck); n = 0; }   // (started empty after all)
     if (r) { g_pc = VK_NULL_HANDLE; VRED("vkCreatePipelineCache %d: pipelines are built without a cache", r); }
-    else VLOGQ(pso, "pipeline cache %s: %zu bytes read (its stamp lists %zu shaders, %llu stale)%s", g_pc_path[0] ? g_pc_path : e && !strcmp(e, "0") ? "(none: DM_VK_PCACHE=0)" : vka_fp_guest() ? "(none: DM_VK_GUEST_FPCR=1)" : "(not kept: no DM_TEMP or HOME)", n,
+    else VLOGQ(pso, "pipeline cache %s (fp16_mode=%d lib_id=%016llx): %zu bytes read (its stamp lists %zu shaders, %llu stale)%s", g_pc_path[0] ? g_pc_path : e && !strcmp(e, "0") ? "(none: DM_VK_PCACHE=0)" : vka_fp_guest() ? "(none: DM_VK_GUEST_FPCR=1)" : "(not kept: no DM_TEMP or HOME)", vka_shader_fp16_mode(), (unsigned long long)g_pc_lib, n,
               g_pck.n, (unsigned long long)g_pck.dead, by_ref ? "; its entries stay in the mapped file until a pipeline asks for them" : n ? "; the driver copied every entry" : "");
     if (!r && n) atomic_store(&g_save_ns, now_ns());   // the loaded snapshot already covers startup; an ordinary save is due after its interval
     g_pc_persisted = !r && n && g_pc_lib;

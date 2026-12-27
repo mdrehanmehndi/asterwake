@@ -1997,3 +1997,225 @@ fail:
     return NULL;
 #undef FAIL
 }
+
+// ---------- RelaxedPrecision FP16 promotion (DM_VK_FS_FP16, vka_spv_fp16_relaxed) ----------
+// Binary-inserts OpDecorate %id RelaxedPrecision (opcode 71, decoration 0) inside the Annotations section for safe FP32 ALU instructions.
+// Strictly preserves the module's SPIR-V version (e.g. 0x10300) and adds no new capabilities or extensions.
+static int fp16_is_glsl_ext(const uint32_t *w, size_t i, uint32_t len) {
+    if (len < 5) return 0;
+    // "GLSL.std.450\0" little-endian words: 0x4C534C47, 0x6474732E, 0x3035342E, 0x00000000
+    return w[i + 2] == 0x4C534C47u && w[i + 3] == 0x6474732Eu && w[i + 4] == 0x3035342Eu && (len == 5 || w[i + 5] == 0u);
+}
+
+static int fp16_is_safe_core(uint32_t op) {
+    switch (op) {
+    case 127: // OpFNegate
+    case 129: // OpFAdd
+    case 131: // OpFSub
+    case 133: // OpFMul
+    case 136: // OpFDiv
+    case 142: // OpVectorTimesScalar
+    case 143: // OpMatrixTimesScalar
+    case 144: // OpVectorTimesMatrix
+    case 145: // OpMatrixTimesVector
+    case 146: // OpMatrixTimesMatrix
+    case 148: // OpDot
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int fp16_is_safe_glsl(uint32_t ext_op) {
+    switch (ext_op) {
+    case 2:  // RoundEven
+    case 3:  // Trunc
+    case 4:  // FAbs
+    case 8:  // Floor
+    case 9:  // Ceil
+    case 13: // Sin
+    case 14: // Cos
+    case 29: // Exp2
+    case 30: // Log2
+    case 31: // Sqrt
+    case 32: // InverseSqrt
+    case 50: // Fma
+    case 79: // NMin
+    case 80: // NMax
+    case 81: // NClamp
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int fp16_is_annotation_op(uint32_t op) {
+    return op == OpDecorate || op == OpMemberDecorate || op == 73 /*OpDecorationGroup*/ ||
+           op == 74 /*OpGroupDecorate*/ || op == 75 /*OpGroupMemberDecorate*/ ||
+           op == OpDecorateId || op == OpDecorateString || op == OpMemberDecorateString;
+}
+
+static int fp16_is_section_after_annot(uint32_t op) {
+    return (op >= 19 && op <= 53) || op == OpVariable || op == OpFunction;
+}
+
+static void fp16_mark_image_operands(const uint32_t *w, size_t i, uint32_t len, uint32_t first_mask_k, uint32_t bound, uint8_t *unsafe) {
+    if (first_mask_k >= len) return;
+    uint32_t mask = w[i + first_mask_k];
+    uint32_t k = first_mask_k + 1;
+    // SPIR-V ImageOperands bits in numerical order (spec Table 3.31):
+    // 0x1 Bias(1), 0x2 Lod(1), 0x4 Grad(2), 0x8 ConstOffset(1), 0x10 Offset(1), 0x20 ConstOffsets(1), 0x40 Sample(1), 0x80 MinLod(1),
+    // 0x100 MakeTexelAvailable(1), 0x200 MakeTexelVisible(1), 0x1000 SignExtend(0), 0x2000 ZeroExtend(0), 0x4000 Nontemporal(0), 0x10000 Offsets(1).
+    static const struct { uint32_t bit; uint32_t n; } ops[] = {
+        {0x0001u, 1}, {0x0002u, 1}, {0x0004u, 2}, {0x0008u, 1},
+        {0x0010u, 1}, {0x0020u, 1}, {0x0040u, 1}, {0x0080u, 1},
+        {0x0100u, 1}, {0x0200u, 1}, {0x10000u, 1},
+    };
+    for (size_t b = 0; b < sizeof(ops) / sizeof(ops[0]); b++) {
+        if (!(mask & ops[b].bit)) continue;
+        for (uint32_t j = 0; j < ops[b].n && k < len; j++, k++) {
+            if (w[i + k] < bound) unsafe[w[i + k]] = 1;
+        }
+    }
+}
+
+uint32_t *vka_spv_fp16_relaxed(const uint32_t *w, size_t nw, size_t *out_nw, int *ops_promoted, char *err, size_t errn) {
+#define FAIL(...) do { if (errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    if (out_nw) *out_nw = 0;
+    if (ops_promoted) *ops_promoted = 0;
+    if (errn) err[0] = 0;
+    if (!w || nw < 5 || w[0] != 0x07230203u) {
+        if (errn) snprintf(err, errn, "not SPIR-V");
+        return NULL;
+    }
+    uint32_t bound = w[3];
+    if (bound == 0 || bound > (16u << 20)) {
+        if (errn) snprintf(err, errn, "invalid SPIR-V id bound %u", bound);
+        return NULL;
+    }
+
+    uint8_t *is_f32 = calloc(bound, 1);
+    uint8_t *is_glsl = calloc(bound, 1);
+    uint8_t *already_rp = calloc(bound, 1);
+    uint8_t *unsafe = calloc(bound, 1);
+    uint8_t *cand = calloc(bound, 1);
+    uint8_t *builtin_bad = calloc(bound, 1);
+    uint32_t *promote_ids = NULL;
+    vec_t o = {0};
+    if (!is_f32 || !is_glsl || !already_rp || !unsafe || !cand || !builtin_bad) FAIL("out of memory");
+
+    // First validate instruction framing and collect imports, types, annotations, and insert point.
+    size_t insert_at = nw;
+    int seen_annot = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
+        if (op == 11 /*OpExtInstImport*/ && len >= 5 && w[i + 1] < bound && fp16_is_glsl_ext(w, i, len))
+            is_glsl[w[i + 1]] = 1;
+        else if (op == OpTypeFloat && len >= 3 && w[i + 1] < bound && w[i + 2] == 32u)
+            is_f32[w[i + 1]] = 1;
+        else if (op == OpTypeVector && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && is_f32[w[i + 2]])
+            is_f32[w[i + 1]] = 1;
+        else if (op == 24 /*OpTypeMatrix*/ && len >= 4 && w[i + 1] < bound && w[i + 2] < bound && is_f32[w[i + 2]])
+            is_f32[w[i + 1]] = 1;
+        else if (op == OpDecorate && len >= 3 && w[i + 1] < bound) {
+            if (w[i + 2] == 0u /*RelaxedPrecision*/) already_rp[w[i + 1]] = 1;
+            else if (w[i + 2] == 11u /*BuiltIn*/ && len >= 4) {
+                uint32_t bi = w[i + 3];
+                if (bi == 0u /*Position*/ || bi == 15u /*FragCoord*/ || bi == 19u /*SamplePosition*/ || bi == 22u /*FragDepth*/) {
+                    builtin_bad[w[i + 1]] = 1;
+                    unsafe[w[i + 1]] = 1;
+                }
+            }
+        }
+        if (fp16_is_annotation_op(op)) seen_annot = 1;
+        else if (insert_at == nw && (seen_annot || fp16_is_section_after_annot(op))) insert_at = i;
+        i += len;
+    }
+    if (insert_at == nw) insert_at = 5;
+
+    // Pass 2: mark unsafe ids (OpBitcast src/dst, image coords/dref/LOD/offsets, buffer-ptr conversions, BuiltIn FragCoord/FragDepth/Position chains & stores).
+    for (size_t i = 5; i < nw; i += w[i] >> 16) {
+        uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        if (op == OpAccessChain || op == OpInBoundsAccessChain) {
+            if (len >= 4 && w[i + 2] < bound && w[i + 3] < bound && builtin_bad[w[i + 3]])
+                builtin_bad[w[i + 2]] = 1;
+        } else if (op == OpLoad) {
+            if (len >= 4 && w[i + 2] < bound && w[i + 3] < bound && builtin_bad[w[i + 3]])
+                unsafe[w[i + 2]] = 1;
+        } else if (op == 62 /*OpStore*/) {
+            if (len >= 3 && w[i + 1] < bound && w[i + 2] < bound && builtin_bad[w[i + 1]])
+                unsafe[w[i + 2]] = 1;
+        } else if (op == OpBitcast) {
+            if (len >= 4) {
+                if (w[i + 2] < bound) unsafe[w[i + 2]] = 1;
+                if (w[i + 3] < bound) unsafe[w[i + 3]] = 1;
+            }
+        } else if (op == 117 /*OpConvertPtrToU*/ || op == 120 /*OpConvertUToPtr*/) {
+            if (len >= 4) {
+                if (w[i + 2] < bound) unsafe[w[i + 2]] = 1;
+                if (w[i + 3] < bound) unsafe[w[i + 3]] = 1;
+            }
+        } else if (op == 99 /*OpImageWrite*/) {
+            if (len >= 3 && w[i + 2] < bound) unsafe[w[i + 2]] = 1; // coord
+            if (len >= 5) fp16_mark_image_operands(w, i, len, 4, bound, unsafe);
+        } else if ((op >= 87 && op <= 98) || (op >= 305 && op <= 316)) {
+            // OpImageSample* / OpImageFetch / OpImageGather / OpImageDrefGather / OpImageRead (and sparse forms)
+            if (len >= 5 && w[i + 4] < bound) unsafe[w[i + 4]] = 1; // coord
+            int has_extra = (op == 89 || op == 90 || op == 93 || op == 94 || op == 97 ||
+                             op == 307 || op == 308 || op == 311 || op == 312 || op == 315);
+            if (has_extra && len >= 6 && w[i + 5] < bound) unsafe[w[i + 5]] = 1; // dref / component
+            fp16_mark_image_operands(w, i, len, has_extra ? 6u : 5u, bound, unsafe);
+        }
+    }
+
+    // Pass 3: collect eligible FP32 ALU result ids in program order.
+    size_t n_prom = 0, cap_prom = 0;
+    for (size_t i = 5; i < nw; i += w[i] >> 16) {
+        uint32_t op = w[i] & 0xffffu, len = w[i] >> 16;
+        uint32_t res_id = 0;
+        if (fp16_is_safe_core(op)) {
+            if (len >= 4 && w[i + 1] < bound && w[i + 2] < bound && is_f32[w[i + 1]])
+                res_id = w[i + 2];
+        } else if (op == OpExtInst && len >= 5) {
+            if (w[i + 1] < bound && w[i + 2] < bound && w[i + 3] < bound &&
+                is_f32[w[i + 1]] && is_glsl[w[i + 3]] && fp16_is_safe_glsl(w[i + 4]))
+                res_id = w[i + 2];
+        }
+        if (res_id && !unsafe[res_id] && !already_rp[res_id] && !cand[res_id]) {
+            cand[res_id] = 1;
+            if (n_prom == cap_prom) {
+                size_t nc = cap_prom ? cap_prom * 2 : 512;
+                uint32_t *p = realloc(promote_ids, nc * sizeof *p);
+                if (!p) FAIL("out of memory");
+                promote_ids = p;
+                cap_prom = nc;
+            }
+            promote_ids[n_prom++] = res_id;
+        }
+    }
+
+    if (!n_prom) {
+        free(is_f32); free(is_glsl); free(already_rp); free(unsafe); free(cand); free(builtin_bad); free(promote_ids);
+        return NULL;
+    }
+
+    // Emit patched module with original header (preserves SPIR-V version 0x10300) and inserted OpDecorate instructions.
+    if (!put_n(&o, w, insert_at)) FAIL("out of memory");
+    for (size_t k = 0; k < n_prom; k++) {
+        uint32_t dec[3] = {(3u << 16) | OpDecorate, promote_ids[k], 0u /*RelaxedPrecision*/};
+        if (!put_n(&o, dec, 3)) FAIL("out of memory");
+    }
+    if (!put_n(&o, w + insert_at, nw - insert_at)) FAIL("out of memory");
+
+    free(is_f32); free(is_glsl); free(already_rp); free(unsafe); free(cand); free(builtin_bad); free(promote_ids);
+    if (out_nw) *out_nw = o.n;
+    if (ops_promoted) *ops_promoted = (int)n_prom;
+    return o.w;
+fail:
+    free(is_f32); free(is_glsl); free(already_rp); free(unsafe); free(cand); free(builtin_bad); free(promote_ids); free(o.w);
+    if (out_nw) *out_nw = 0;
+    if (ops_promoted) *ops_promoted = 0;
+    return NULL;
+#undef FAIL
+}

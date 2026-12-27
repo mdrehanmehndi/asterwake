@@ -15,5 +15,8 @@ void vka_hotfix_note_arena_bytes(uint64_t bytes);
 void vka_hotfix_note_occl_query(void);
 void vka_hotfix_note_ndsr_hit(void);
 void vka_hotfix_note_gmem_vs(int sites);
+void vka_hotfix_note_fp16(int ops);
+void vka_hotfix_note_fp16_skip_nan(void);
+void vka_hotfix_note_fp16_err(void);
 void vka_hotfix_note_sgsr2(int used_depth, int cam_reset);
 void vka_hotfix_stats_line(uint64_t frame);
