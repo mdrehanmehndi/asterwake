@@ -46,6 +46,7 @@
 #define VKA_MEMU_F_INDEXED 2      // indexed triangles: the vertex and index regions apart, the indices the arena's vertex numbers (VBASE / VW + workgroup x MAXV + v)
 #define VKA_MEMU_F_INTERLEAVED 4  // one slot of VSTRIDE words per mesh workgroup (vertices, then primitives), its base a multiple of the slot: the vertex shader finds it from VertexIndex
 #define VKA_MEMU_F_SEARCH_FULL 8  // a mesh workgroup finds its task in all 17 steps of the search (DM_VK_MESH_EMU_SEARCH=0), not only the log2(tasks) + 1 it needs
+#define VKA_MEMU_F_PACK64 16      // two logical 32-lane mesh workgroups packed into one physical 64-lane workgroup (MESH_XA halved; DM_VK_MEMU_PACK64)
 // The vertex region's order is the module's, not a record word: a compute form and vertex shader made component-major (DM_VK_MESH_EMU_SOA; vka_memu_spv.h
 // vka_memu_vword) store word w of a workgroup's vertex v at slot + w x MAXV + v, and an indexed draw's indices are (VBASE / VW << VKA_MEMU_VBITS) + v
 

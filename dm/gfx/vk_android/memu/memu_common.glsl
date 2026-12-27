@@ -37,6 +37,12 @@ void place(uint R, uint want) {
     uint y = x != 0u ? (total + x - 1u) / x : 1u;
     r[R + VKA_MEMU_R_MESH_X] = x; r[R + VKA_MEMU_R_MESH_X + 1] = y; r[R + VKA_MEMU_R_MESH_X + 2] = 1u;
     r[R + VKA_MEMU_R_MESH_XA] = x; r[R + VKA_MEMU_R_MESH_XA + 1] = y; r[R + VKA_MEMU_R_MESH_XA + 2] = 1u;   // (the same, where the mesh dispatch reads it: vka_memu_abi.h)
+    if ((flags & VKA_MEMU_F_PACK64) != 0u) {
+        uint ptotal = (total + 1u) >> 1;
+        uint px = min(ptotal, mx);
+        uint py = px != 0u ? (ptotal + px - 1u) / px : 1u;
+        r[R + VKA_MEMU_R_MESH_XA] = px; r[R + VKA_MEMU_R_MESH_XA + 1] = py; r[R + VKA_MEMU_R_MESH_XA + 2] = 1u;
+    }
     if ((flags & VKA_MEMU_F_INDEXED) != 0u) {
         r[R + VKA_MEMU_R_DRAW] = total * dv; r[R + VKA_MEMU_R_DRAW + 1] = 1u; r[R + VKA_MEMU_R_DRAW + 2] = pb; r[R + VKA_MEMU_R_DRAW + 3] = 0u; r[R + VKA_MEMU_R_DRAW + 4] = 0u;
     } else {

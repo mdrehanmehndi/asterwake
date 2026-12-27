@@ -15,11 +15,13 @@ typedef struct vka_memu_sh {
     uint32_t nsb;                    // its storage buffer descriptors (with the emulation's two: within maxPerStageDescriptorStorageBuffers)
     dmsh_vk_entry ve[2];             // vertex shader entries by vertex order
     struct vka_shader *cs[2][2], *vs[2];   // by GL depth, then vertex order (DM_VK_MESH_EMU_SOA: 1 component-major); the vertex shaders by vertex order
+    uint8_t packed[2][2];            // 1 when cs[gl][soa] was packed 2x32->64 (VKA_MEMU_F_PACK64)
 } vka_memu_sh;
 #define VKA_MEMU_KEY_CS 0x4d454d555f43535full   // a compute form's key: the shader's key XOR this (XOR VKA_MEMU_KEY_GL for GL depth): no library key
 #define VKA_MEMU_KEY_GL 0x00000000474c3130ull
 #define VKA_MEMU_KEY_VS 0x4d454d555f56535full
 #define VKA_MEMU_KEY_SOA 0x0000000000534f41ull   // XORed into a mesh shader's compute form and vertex shader made component-major (vka_memu_spv.h vka_memu_vword)
+#define VKA_MEMU_KEY_PACK64 0x0000000000503634ull // XORed into a mesh compute form packed 2x32->64 (prevents stale pipeline-cache collisions)
 // The derived forms by key tag: the compute form (GL depth 0, 1) and the vertex shader, each vertex-major, then component-major (prewarm: vka_memu_by_key, vka_pwshader.inc)
 #define VKA_MEMU_NTAG 6
 // (form i: i % 3 is 0 compute, 1 compute with GL depth, 2 vertex shader; i / 3 the vertex order)
@@ -50,5 +52,5 @@ void vka_memu_retire(uint64_t fence);                            // the arena us
 int vka_memu_helpers(VkPipeline *setup, VkPipeline *dist, VkPipelineLayout *layout);   // the setup and distribution pipelines, their layout (push descriptors: records, control, arena)
 int vka_memu_occ_pipe(VkPipeline *pipe, VkPipelineLayout *layout);   // the occlusion test's depth pyramid pipeline and layout (push descriptors: depth image, levels), 0 = none (logged)
 void vka_memu_stats(char *b, size_t n);                          // the replay's statistics line part
-extern uint64_t vka_memu_n_batches, vka_memu_n_draws, vka_memu_n_splits, vka_memu_n_skip;
+extern uint64_t vka_memu_n_batches, vka_memu_n_draws, vka_memu_n_splits, vka_memu_n_skip, vka_memu_n_pack64, vka_memu_n_pack64_skip;
 void vka_memu_bench(void);                                       // DM_VK_MEMU_BENCH: the compute benchmark (vka_memu.c), run once by vka_init

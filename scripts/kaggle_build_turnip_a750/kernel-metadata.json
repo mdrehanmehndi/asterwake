@@ -1,0 +1,13 @@
+{
+  "id": "ran9itso/turnip-a750-lazypvtmem",
+  "title": "Turnip A750 LazyPvtmem",
+  "code_file": "build_turnip_a750.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_internet": true,
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}

@@ -21,7 +21,7 @@
 #include <errno.h>
 #include <unistd.h>
 
-uint64_t vka_memu_n_batches, vka_memu_n_draws, vka_memu_n_splits, vka_memu_n_skip;
+uint64_t vka_memu_n_batches, vka_memu_n_draws, vka_memu_n_splits, vka_memu_n_skip, vka_memu_n_pack64, vka_memu_n_pack64_skip;
 extern uint64_t vka_memu_n_cross, vka_memu_n_dropped, vka_memu_n_nbar, vka_memu_n_cond, vka_memu_n_cskip, vka_memu_n_soa, vka_memu_n_soa_no, vka_memu_n_vcut;   // vka_memu_draw.inc
 static uint64_t g_wg_mesh, g_wg_task, g_words;   // what the finished submissions ran and handed out (harvest): mesh and task workgroups, arena words (the statistics)
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -71,18 +71,28 @@ static void derive_init(vka_shader *v, vka_shader *s, const dmsh_vk_entry *e, Vk
     if (kind == 2) { v->b = NULL; v->c1_len = 0; }
 }
 // Both the draw and the predictor build this module. Its entry is allocated with the shader.
-static vka_shader *memu_make_cs(vka_shader *s, int gl, int soa, int trial) {
-    char err[256] = ""; size_t nb = 0, fn = 0, on = 0;
+static vka_shader *memu_make_cs(vka_shader *s, int gl, int soa, int trial, int *out_packed) {
+    char err[256] = ""; size_t nb = 0, fn = 0, on = 0; int packed = 0;
+    int pack_on = !trial && s->e->stage == DMSH_VK_STAGE_MS && VKA_ENV("DM_VK_MEMU_PACK64", 1) != 0;
+    uint32_t max_lds = (uint32_t)VKA_ENV("DM_VK_MEMU_PACK64_MAX_LDS", 16384);
+    uint32_t hw_half = V.props.limits.maxComputeSharedMemorySize / 2u;
+    if (hw_half && max_lds > hw_half) max_lds = hw_half;
     uint32_t *w = vka_shader_memu_words(s, &nb, err, sizeof err);
     uint32_t *fz = w ? vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)gl, &fn) : NULL;   // (folded: Qualcomm's lanes read 0 in a compute module with a specialization constant)
-    uint32_t *o = w ? vka_memu_cs(fz ? fz : w, fz ? fn : nb / 4, soa, &on, err, sizeof err) : NULL;
+    uint32_t *o = w ? vka_memu_cs_ex(fz ? fz : w, fz ? fn : nb / 4, soa, pack_on, max_lds, &packed, &on, err, sizeof err) : NULL;
     VkShaderModule mod = o ? make_module(o, on) : VK_NULL_HANDLE;
     free(w); free(fz); free(o);
     if (!mod) { static _Atomic int n; if (!trial && atomic_fetch_add(&n, 1) < 16) VRED("%s shader %016llx: its compute form not made (%s); its draws are skipped", stage_name(s->e->stage), (unsigned long long)s->key, err[0] ? err : "vkCreateShaderModule failed"); return NULL; }
+    if (!trial && s->e->stage == DMSH_VK_STAGE_MS) {
+        if (packed) vka_memu_n_pack64++; else if (pack_on) vka_memu_n_pack64_skip++;
+        static _Atomic int np;
+        if (pack_on && atomic_fetch_add(&np, 1) < 12) VLOG("memu pack64: mesh %016llx %s (max_lds=%u)", (unsigned long long)s->key, packed ? "PACKED 2x32->64" : "kept 32", max_lds);
+    }
+    if (out_packed) *out_packed = packed;
     vka_shader *v = malloc(sizeof *v + sizeof(dmsh_vk_entry));
     if (!v) { vk.vkDestroyShaderModule(V.dev, mod, NULL); return NULL; }
     dmsh_vk_entry *e = (dmsh_vk_entry *)(v + 1);
-    *e = *s->e; e->stage = DMSH_VK_STAGE_CS; e->key = s->key ^ vka_memu_tag(gl + 3 * soa);
+    *e = *s->e; e->stage = DMSH_VK_STAGE_CS; e->key = s->key ^ vka_memu_tag(gl + 3 * soa) ^ (packed ? VKA_MEMU_KEY_PACK64 : 0);
     e->flags &= (uint16_t)~DMSH_VK_F_GL_DEPTH;
     derive_init(v, s, e, mod, s->e->stage == DMSH_VK_STAGE_TS ? 3 : 1);
     return v;
@@ -95,16 +105,18 @@ void vka_memu_free_cs(vka_shader *s) {
 vka_shader *vka_memu_trial_cs(vka_shader *s, int form) {
     int gl = vka_memu_tag_gl(form), soa = vka_memu_tag_soa(form);
     if ((gl && !(s->e->flags & DMSH_VK_F_GL_DEPTH)) || !(vka_memu_orders(s) & (1u << soa))) return NULL;
-    return memu_make_cs(s, gl, soa, 1);
+    return memu_make_cs(s, gl, soa, 1, NULL);
 }
 vka_shader *vka_memu_cs_of(vka_shader *s, int gl, int soa) {
     vka_memu_sh *d = vka_memu_of(s); if (!d) return NULL;
     gl = gl && (s->e->flags & DMSH_VK_F_GL_DEPTH); soa = soa && !d->L.task;
     pthread_mutex_lock(&g_mu); vka_shader *have = d->cs[gl][soa]; pthread_mutex_unlock(&g_mu);
     if (have) return have;
-    vka_shader *v = memu_make_cs(s, gl, soa, 0); if (!v) return NULL;
+    int packed = 0;
+    vka_shader *v = memu_make_cs(s, gl, soa, 0, &packed); if (!v) return NULL;
     pthread_mutex_lock(&g_mu);
     if (d->cs[gl][soa]) { vka_shader *h = d->cs[gl][soa]; pthread_mutex_unlock(&g_mu); vka_memu_free_cs(v); return h; }
+    d->packed[gl][soa] = (uint8_t)(packed ? 1 : 0);
     d->cs[gl][soa] = v; pthread_mutex_unlock(&g_mu);
     return v;
 }
@@ -410,6 +422,9 @@ void vka_memu_stats(char *b, size_t n) {
                                    (double)(g_wg_mesh - wm0) / fr, (double)(g_wg_task - wt0) / fr, (double)(g_words - ww0) / fr / 262144.0, (unsigned long long)nso, (unsigned long long)nd, (unsigned long long)nsn);
     static uint64_t vc0; uint64_t nvc = vka_memu_n_vcut - vc0; vc0 = vka_memu_n_vcut; bl = strlen(b);
     if (nvc && bl < n) snprintf(b + bl, n - bl, "; %llu draws given no mesh work for the vegetation cut (DM_VK_MESH_EMU_VCUT)", (unsigned long long)nvc);
+    bl = strlen(b);
+    if ((vka_memu_n_pack64 || vka_memu_n_pack64_skip) && bl < n)
+        snprintf(b + bl, n - bl, "; pack64 %llu packed / %llu kept32", (unsigned long long)vka_memu_n_pack64, (unsigned long long)vka_memu_n_pack64_skip);
     f0 = f; wm0 = g_wg_mesh; wt0 = g_wg_task; ww0 = g_words; so0 = vka_memu_n_soa; sn0 = vka_memu_n_soa_no;
 }
 

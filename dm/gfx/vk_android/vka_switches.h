@@ -295,6 +295,8 @@
     X(DM_VK_MESH_EMU_PREDICT,    1, live, shader, "", 0, "0: the old arena sizing for an A/B: each arena starts at DM_VK_MESH_EMU_START_MB and doubles only after a...") \
     X(DM_VK_MESH_EMU_RESET,      1, restart, shader, "", 0, "0: mesh draws through compute hand out their arena across the whole submission, as before 2026-11-23; with 1...") \
     X(DM_VK_MESH_EMU_SEARCH,     0, live, shader, "", 0, "0: each mesh workgroup through compute finds its task in all 17 steps of the binary search, as before...") \
+    X(DM_VK_MEMU_PACK64,         1, restart, shader, "", 0, "1: pack two 32-lane compute-mesh workgroups into one 64-lane workgroup when static LDS fits (A750 wave packing)") \
+    X(DM_VK_MEMU_PACK64_MAX_LDS, 16384, restart, shader, "", 0, "=<bytes>: max static Workgroup LDS bytes per logical 32-lane mesh workgroup eligible for DM_VK_MEMU_PACK64 (default 16384)") \
     X(DM_VK_MESH_EMU_SOA,        0, live, shader, "", 0, "0: the mesh draws through compute write their vertices vertex-major (word w of vertex v at v x words + w), as...") \
     X(DM_VK_MESH_EMU_START_MB,   16, live, shader, "", 0, "=<MiB>: the least arena a submission's mesh draws through compute get, the size every arena had at the start...") \
     X(DM_VK_MESH_EMU_VCUT,       0, live, shader, "", 0, "1: a mesh draw that Lower vegetation detail omits (DM_VK_VEGETATION=0, the profile's mesh_vegetation_cut...") \

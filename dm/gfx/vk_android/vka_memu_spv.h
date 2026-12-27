@@ -39,6 +39,9 @@ void vka_memu_rec_mesh(const vka_memu_layout *L, uint32_t rec[32]);
 // workgroups to the control word VKA_MEMU_CTL_MESH_WG / _TASK_WG (set 0 binding VKA_MEMU_CTL_BINDING). The search for the task takes the steps it needs unless the record has
 // VKA_MEMU_F_SEARCH_FULL (all 17, the old form; the result is the same)
 uint32_t *vka_memu_cs(const uint32_t *w, size_t nw, int soa, size_t *out_nw, char *err, size_t errn);
+// Same as vka_memu_cs, optionally packing two 32-lane mesh workgroups into one 64-lane workgroup (DM_VK_MEMU_PACK64) when static Workgroup LDS <= max_lds.
+// Sets *out_packed = 1 if packed (caller must set VKA_MEMU_F_PACK64 in the draw record so MESH_XA is halved).
+uint32_t *vka_memu_cs_ex(const uint32_t *w, size_t nw, int soa, int pack64, uint32_t max_lds, int *out_packed, size_t *out_nw, char *err, size_t errn);
 // The vertex shader that draws a mesh layout's arena words: indexed (VertexIndex = the arena vertex) or expanded (VertexIndex = slot x DRAWV + primitive x corners +
 // corner), with Position (Invariant), PointSize for points, every per-vertex location, and every per-primitive location as an output of each of its corners. Set 0
 // binding VKA_MEMU_ARENA_BINDING. soa: it reads the vertex region component-major, as vka_memu_cs(soa) wrote it. malloc'd (*out_nw words), NULL with the reason in err
