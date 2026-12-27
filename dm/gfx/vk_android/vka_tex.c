@@ -599,6 +599,7 @@ static int park_drop_locked(vka_img *im) {   // a parked image goes now (evicted
 static int rc_on(void) { return VKA_ENV("DM_VK_RECREATE_DIAG", 0); }
 static void rc_note(vka_img *im);
 static int img_pressed(void);
+static int img_ahead_armed(void);
 static void unref_locked(vka_img *im) {
     if (!V.scoped_map || im->refs == 1) atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
     if (--im->refs) return;
@@ -2736,7 +2737,7 @@ int vka_tex_ahead(const int *ids, int n) {
     int mode = ahead_mode();
     if (!mode || !VKA_ENV("DM_VK_TEX_WILLNEED", 1)) return 0;
     nvn_pool_use(1); pthread_mutex_lock(&g_tmu);
-    if (img_pressed() || (g_img_saver.swap >> 20) > 200) {
+    if (img_ahead_armed()) {
         // Mode 2 measures the same group with only the usual first-use hints (src_willneed).
         g_group = mode; g_as.groups++; g_as.ids += n;
         if (mode == 1) for (int i = 0; i < n; i++) ra_sample(ids[i]);
@@ -2846,6 +2847,7 @@ static uint64_t img_ws_bytes(uint64_t cur_frame) { return img_used_bytes(cur_fra
 static int g_img_tight;   // RAM saver Strong out of RAM at the last limit update (vklr_tight)
 static _Atomic int g_kind_due;   // DM_VK_IMG_DIAG with Strong out of RAM: the breakdown of the images at the next frame
 static int img_pressed(void) { return g_psi.pressed || g_img_tight; }
+static int img_ahead_armed(void) { return img_pressed() || (g_img_saver.swap >> 20) > 200; }
 void vka_tex_diag_frame(void) {   // (vka_exec.c, at a frame's end)
     grid_frame();
     if (atomic_exchange(&g_kind_due, 0)) vka_tex_kind_log();
@@ -3533,7 +3535,9 @@ static vka_img *move_create(vka_img *im) {
         if (image_create_handle(im, &n->img)) { free(n); return NULL; }
         VkMemoryRequirements mr;
         vk.vkGetImageMemoryRequirements(V.dev, n->img, &mr);
-        if (vka_imem_bind_kind(n->img, mr.memoryTypeBits, &mr, im->gpu_owned || im->mode == ST_ZERO, &n->m)) {
+        uint32_t mt = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+        if (mt == UINT32_MAX) mt = vka_mem_type(mr.memoryTypeBits, 0, 0);
+        if (mt == UINT32_MAX || vka_imem_bind_kind(n->img, mt, &mr, im->gpu_owned || im->mode == ST_ZERO, &n->m)) {
             vk.vkDestroyImage(V.dev, n->img, NULL); free(n); return NULL;
         }
         view_ent **tail = &VIEWS(n);
