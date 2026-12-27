@@ -2,15 +2,18 @@
 """Self-contained Kaggle build script for a clean Adreno 750 Turnip driver.
 
 Base: Mesa da3f9ea9b1 (exact same base commit as hang-free Turnip_Gen8_V41).
-Patches (from mamcjr/Swap2-Turnip, EXCLUDING A8xx/hang-suspect 0002, 0004, 0005c, 0010):
+Patches (from mamcjr/Swap2-Turnip, EXCLUDING A8xx/hang-suspect 0002, 0004, 0005c):
   - 0001-ir3-spill-sparse-next-use.patch        (peak CS compile RAM 4.24 -> 0.80 GB)
   - 0007-vk-pipeline-cache-borrowed-initial-data.patch (zero-copy pipeline cache load)
+  - 0010-occlusion-query-no-wfi-in-pass.patch   (drop per-OQ WFI inside render passes; TU_OQ_PASS_BARRIER=1 to restore)
   - 0012-ir3-spill-slot-reuse.patch             (IR3_SPILL_SLOT_REUSE)
   - 0013-tu-pvtmem-grow-to-size-needed.patch    (TU_PVTMEM_GROW=512)
   - 0014-tu-pvtmem-backed-at-first-bind.patch   (TU_PVTMEM_LAZY=1)
   - 0019-nir-range-phi-search-stops-at-known-ranges.patch (faster nir_opt_uub)
-Plus thermal-aware KGSL_PROP_PWR_CONSTRAINT note/helper (correct sign: PWR_MAX only
-while AThermal_getThermalHeadroom() < 0.75, step down at >= 0.80).
+Note: upstream ce116a018e (drop CCU depth invalidation on OQ end) is NOT needed on da3f9ea9b1
+because FD_CCU_INVALIDATE_DEPTH is not present in tu_query_pool.cc at da3f9ea9b1.
+Plus thermal-gated KGSL_PROP_PWR_CONSTRAINT in tu_knl_kgsl.cc (PWR_MAX only while
+AThermal_getThermalHeadroom() < 0.75, release at >= 0.80; TU_PWR_CONSTRAINT=0 disables).
 
 Outputs in /kaggle/working/:
   - libvulkan_freedreno.so (arm64-v8a, KGSL, 16 KB ELF aligned)
@@ -35,11 +38,124 @@ RAW_BASE = "https://raw.githubusercontent.com/mamcjr/Swap2-Turnip/main/patches"
 PATCHES = [
     "0001-ir3-spill-sparse-next-use.patch",
     "0007-vk-pipeline-cache-borrowed-initial-data.patch",
+    "0010-occlusion-query-no-wfi-in-pass.patch",
     "0012-ir3-spill-slot-reuse.patch",
     "0013-tu-pvtmem-grow-to-size-needed.patch",
     "0014-tu-pvtmem-backed-at-first-bind.patch",
     "0019-nir-range-phi-search-stops-at-known-ranges.patch",
 ]
+
+PWR_CONSTRAINT_HELPER = r'''
+static void
+tu_kgsl_update_pwr_constraint(int fd, uint32_t ctx_id, bool is_new)
+{
+   static int enabled = -1;
+   if (enabled < 0) {
+      const char *env = os_get_option("TU_PWR_CONSTRAINT");
+      enabled = (!env || atoi(env) != 0) ? 1 : 0;
+   }
+   if (!enabled)
+      return;
+
+   typedef void *(*fn_acquire_t)(void);
+   typedef float (*fn_headroom_t)(void *, int32_t);
+   static int sym_init = 0;
+   static void *mgr = NULL;
+   static fn_headroom_t get_hr = NULL;
+   if (!sym_init) {
+      sym_init = 1;
+      void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+      if (lib) {
+         fn_acquire_t acq = (fn_acquire_t)dlsym(lib, "AThermal_acquireManager");
+         get_hr = (fn_headroom_t)dlsym(lib, "AThermal_getThermalHeadroom");
+         if (acq && get_hr)
+            mgr = acq();
+      }
+   }
+
+   float hr = (mgr && get_hr) ? get_hr(mgr, 0) : NAN;
+   static std::atomic<int> cur_state{-1}; /* -1=unset, 0=none, 1=max */
+   int prev = cur_state.load(std::memory_order_relaxed);
+   int want = prev;
+   if (isnan(hr)) {
+      if (is_new)
+         want = 1;
+      else
+         return;
+   } else if (hr < 0.75f) {
+      want = 1;
+   } else if (hr >= 0.80f) {
+      want = 0;
+   } else if (is_new) {
+      want = 0;
+   }
+
+   if (!is_new && want == prev)
+      return;
+
+   struct kgsl_device_constraint_pwrlevel pwr = {
+      .level = KGSL_CONSTRAINT_PWR_MAX,
+   };
+   struct kgsl_device_constraint constraint = {
+      .type = want ? KGSL_CONSTRAINT_PWRLEVEL : KGSL_CONSTRAINT_NONE,
+      .context_id = ctx_id,
+      .data = want ? &pwr : NULL,
+      .size = want ? sizeof(pwr) : 0,
+   };
+   struct kgsl_device_getproperty prop = {
+      .type = KGSL_PROP_PWR_CONSTRAINT,
+      .value = &constraint,
+      .sizebytes = sizeof(constraint),
+   };
+   int ret = safe_ioctl(fd, IOCTL_KGSL_SETPROPERTY, &prop);
+   if (ret == 0)
+      cur_state.store(want, std::memory_order_relaxed);
+   if (is_new || want != prev)
+      fprintf(stderr, "tu_kgsl: pwr_constraint ctx=%u want=%s hr=%.2f ret=%d errno=%d\n",
+              ctx_id, want ? "MAX" : "NONE", isnan(hr) ? -1.0f : hr, ret, ret ? errno : 0);
+}
+'''
+
+
+def patch_kgsl_pwr_constraint(mesa_dir: Path) -> None:
+    kgsl_cc = mesa_dir / "src/freedreno/vulkan/tu_knl_kgsl.cc"
+    src = kgsl_cc.read_text()
+
+    anchor_hdr = '#include "tu_rmv.h"\n'
+    if anchor_hdr not in src:
+        raise RuntimeError("tu_knl_kgsl.cc header anchor not found")
+    src = src.replace(anchor_hdr, '#include <atomic>\n#include <dlfcn.h>\n#include <math.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include "util/os_misc.h"\n' + anchor_hdr, 1)
+
+    anchor_helper = 'static int\nkgsl_submitqueue_new('
+    if anchor_helper not in src:
+        raise RuntimeError("tu_knl_kgsl.cc kgsl_submitqueue_new signature not found")
+    src = src.replace(anchor_helper, PWR_CONSTRAINT_HELPER + '\n' + anchor_helper, 1)
+
+    anchor_new = '   queue->msm_queue_id = req.drawctxt_id;\n\n   return 0;\n}'
+    repl_new = (
+        '   queue->msm_queue_id = req.drawctxt_id;\n'
+        '   tu_kgsl_update_pwr_constraint(dev->physical_device->local_fd, queue->msm_queue_id, true);\n\n'
+        '   return 0;\n}'
+    )
+    if anchor_new not in src:
+        raise RuntimeError("tu_knl_kgsl.cc kgsl_submitqueue_new anchor not found")
+    src = src.replace(anchor_new, repl_new, 1)
+
+    anchor_sub = '#if HAVE_PERFETTO\n   if (profiling_buffer) {\n      struct tu_perfetto_clocks clocks = { 0 };\n      tu_perfetto_end_submit(queue, queue->device->submit_count,'
+    repl_sub = (
+        '   {\n'
+        '      static std::atomic<uint64_t> pwr_submit_ctr{0};\n'
+        '      if ((pwr_submit_ctr.fetch_add(1, std::memory_order_relaxed) + 1) % 1000 == 0)\n'
+        '         tu_kgsl_update_pwr_constraint(queue->device->physical_device->local_fd,\n'
+        '                                       queue->msm_queue_id, false);\n'
+        '   }\n\n' + anchor_sub
+    )
+    if anchor_sub not in src:
+        raise RuntimeError("tu_knl_kgsl.cc kgsl_queue_submit anchor not found")
+    src = src.replace(anchor_sub, repl_sub, 1)
+
+    kgsl_cc.write_text(src)
+    print("Patched tu_knl_kgsl.cc with thermal-gated KGSL_PROP_PWR_CONSTRAINT", flush=True)
 NDK_VER = "r27c"
 NDK_URL = f"https://dl.google.com/android/repository/android-ndk-{NDK_VER}-linux.zip"
 API = 29
@@ -130,6 +246,12 @@ def main() -> int:
         run(["patch", "-p1", "-i", str(p)], cwd=mesa_dir)
         applied.append(name)
 
+    # 4b. Verify ce116a018e not needed on da3f9ea9b1, then add thermal-gated KGSL_PROP_PWR_CONSTRAINT
+    qp_src = (mesa_dir / "src/freedreno/vulkan/tu_query_pool.cc").read_text()
+    print(f"tu_query_pool.cc has FD_CCU_INVALIDATE_DEPTH: {'FD_CCU_INVALIDATE_DEPTH' in qp_src}", flush=True)
+    patch_kgsl_pwr_constraint(mesa_dir)
+    applied.append("kgsl-thermal-pwr-constraint")
+
     # 5. Cross-file with 16 KB page alignment
     empty_pc = work / "pkgconfig-empty"
     empty_pc.mkdir(exist_ok=True)
@@ -189,9 +311,9 @@ endian = 'little'
     meta = {
         "schemaVersion": 1,
         "name": "Turnip_A750_LazyPvtmem",
-        "description": f"Adreno 750 Turnip (Mesa {MESA_COMMIT} + safe patches 0001 0007 0012 0013 0014 0019; excludes A8xx/hang suspects 0002 0004 0005c 0010)",
+        "description": f"Adreno 750 Turnip v4 (Mesa {MESA_COMMIT} + safe 0001 0007 0010 0012 0013 0014 0019 + thermal-gated KGSL_PROP_PWR_CONSTRAINT; excludes 0002 0004 0005c)",
         "author": "asterwake-a750",
-        "packageVersion": "1",
+        "packageVersion": "4",
         "vendor": "Mesa",
         "driverVersion": "Vulkan 1.4",
         "minApi": API,

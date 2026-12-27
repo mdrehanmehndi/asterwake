@@ -74,7 +74,7 @@ static void derive_init(vka_shader *v, vka_shader *s, const dmsh_vk_entry *e, Vk
 static vka_shader *memu_make_cs(vka_shader *s, int gl, int soa, int trial, int *out_packed) {
     char err[256] = ""; size_t nb = 0, fn = 0, on = 0; int packed = 0;
     int pack_on = !trial && s->e->stage == DMSH_VK_STAGE_MS && VKA_ENV("DM_VK_MEMU_PACK64", 1) != 0;
-    uint32_t max_lds = (uint32_t)VKA_ENV("DM_VK_MEMU_PACK64_MAX_LDS", 16384);
+    uint32_t max_lds = (uint32_t)VKA_ENV("DM_VK_MEMU_PACK64_MAX_LDS", 12288);
     uint32_t hw_half = V.props.limits.maxComputeSharedMemorySize / 2u;
     if (hw_half && max_lds > hw_half) max_lds = hw_half;
     uint32_t *w = vka_shader_memu_words(s, &nb, err, sizeof err);
@@ -86,7 +86,8 @@ static vka_shader *memu_make_cs(vka_shader *s, int gl, int soa, int trial, int *
     if (!trial && s->e->stage == DMSH_VK_STAGE_MS) {
         if (packed) vka_memu_n_pack64++; else if (pack_on) vka_memu_n_pack64_skip++;
         static _Atomic int np;
-        if (pack_on && atomic_fetch_add(&np, 1) < 12) VLOG("memu pack64: mesh %016llx %s (max_lds=%u)", (unsigned long long)s->key, packed ? "PACKED 2x32->64" : "kept 32", max_lds);
+        if (pack_on && (atomic_fetch_add(&np, 1) < 12 || s->key == 0xfed302d791a4ba43ull || s->key == 0xeb021183bf9b0092ull))
+            VLOG("memu pack64: mesh %016llx %s (max_lds=%u)", (unsigned long long)s->key, packed ? "PACKED 2x32->64" : "kept 32", max_lds);
     }
     if (out_packed) *out_packed = packed;
     vka_shader *v = malloc(sizeof *v + sizeof(dmsh_vk_entry));

@@ -74,6 +74,7 @@
     X(DM_VK_BANDS,               1, live, tex, "", 0, "0: a tracked block-linear 2D texture whose storage the CPU wrote is re-uploaded whole instead of only the...") \
     X(DM_VK_BAR_KEEP,            1, live, sync, "", 0, "1: a game barrier inside an open draw pass is taken inside the pass when no draw of the pass wrote memory...") \
     X(DM_VK_BAR_NARROW,          1, live, sync, "", 0, "0: records every game barrier outside a draw pass as a full barrier at once, as before 2026-11-10; default 1:...") \
+    X(DM_VK_BAR_NARROW_CS,       1, live, sync, "", 0, "1: preserve compute-only barrier tracking across pure COMPUTE->COMPUTE/INDIRECT barriers (e.g. memu_bar(0))") \
     X(DM_VK_BC_RT,               1, live, draw, "", 0, "0: a block-compressed texture drawn into through an uncompressed view of its blocks (a GPU block encoder) is...") \
     X(DM_VK_BIGIMG_MB,           64.0, live, tex, "", 0, "=<MiB>: logs a large image: line (texture serial, size, format, flags, pool) for each image whose memory is...") \
     X(DM_VK_BIND_LOG,            VKS_AT_USE, live, draw, "", 0, "=<hex key>[,…]: logs the binding records of those compute shaders' dispatches (the first 12 in all): each...") \
@@ -296,7 +297,8 @@
     X(DM_VK_MESH_EMU_RESET,      1, restart, shader, "", 0, "0: mesh draws through compute hand out their arena across the whole submission, as before 2026-11-23; with 1...") \
     X(DM_VK_MESH_EMU_SEARCH,     0, live, shader, "", 0, "0: each mesh workgroup through compute finds its task in all 17 steps of the binary search, as before...") \
     X(DM_VK_MEMU_PACK64,         1, restart, shader, "", 0, "1: pack two 32-lane compute-mesh workgroups into one 64-lane workgroup when static LDS fits (A750 wave packing)") \
-    X(DM_VK_MEMU_PACK64_MAX_LDS, 16384, restart, shader, "", 0, "=<bytes>: max static Workgroup LDS bytes per logical 32-lane mesh workgroup eligible for DM_VK_MEMU_PACK64 (default 16384)") \
+    X(DM_VK_MEMU_CROSS_SIG,      1, live, draw, "", 0, "1: let mesh look-ahead step past OP_SIGNAL_EVENT (still CPU-only in rc_block_ok)") \
+    X(DM_VK_MEMU_PACK64_MAX_LDS, 12288, restart, shader, "", 0, "=<bytes>: max static Workgroup LDS bytes per logical 32-lane mesh workgroup eligible for DM_VK_MEMU_PACK64 (default 12288)") \
     X(DM_VK_MESH_EMU_SOA,        0, live, shader, "", 0, "0: the mesh draws through compute write their vertices vertex-major (word w of vertex v at v x words + w), as...") \
     X(DM_VK_MESH_EMU_START_MB,   16, live, shader, "", 0, "=<MiB>: the least arena a submission's mesh draws through compute get, the size every arena had at the start...") \
     X(DM_VK_MESH_EMU_VCUT,       0, live, shader, "", 0, "1: a mesh draw that Lower vegetation detail omits (DM_VK_VEGETATION=0, the profile's mesh_vegetation_cut...") \

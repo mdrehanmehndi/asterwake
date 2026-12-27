@@ -14,6 +14,8 @@
 
 static _Atomic(VkCommandBuffer) g_tcb;   // the replay's command buffer being recorded (vka_gbar_cb); the state below is the replay thread's
 static vkgb G; static vkgb_stats GS, GS0;
+static uint64_t g_gb_full_rp, g_gb_full_other, g_gb_full_off, g_gb_cs_kept;
+static uint64_t g_gb_full_rp0, g_gb_full_other0, g_gb_full_off0, g_gb_cs_kept0;
 
 #define GB_FNS(X) X(vkCmdPipelineBarrier) X(vkCmdCopyBuffer) X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) \
     X(vkCmdCopyImage) X(vkCmdBlitImage) X(vkCmdResolveImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) X(vkCmdBeginRendering) X(vkCmdBeginRenderPass) \
@@ -59,7 +61,15 @@ static void VKAPI_CALL g_vkCmdPipelineBarrier(VkCommandBuffer cb, VkPipelineStag
     int full = 0;
     if (s == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT && d == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)
         for (uint32_t k = 0; k < nm && !full; k++) full = (m[k].srcAccessMask & VK_ACCESS_MEMORY_WRITE_BIT) && (m[k].dstAccessMask & (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) == (VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-    pre(cb, full ? VKGB_C_FULL : VKGB_C_WORK);
+    int cs_only = !full && !nb && !ni && s == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+                  !(d & ~(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT));
+    if (cs_only && VKA_ENV("DM_VK_BAR_NARROW_CS", 1) && cb && cb == atomic_load_explicit(&g_tcb, memory_order_relaxed) &&
+        !G.pend && G.since != VKGB_OTHER) {
+        g_gb_cs_kept++;
+        pre(cb, VKGB_C_STATE);
+    } else {
+        pre(cb, full ? VKGB_C_FULL : VKGB_C_WORK);
+    }
     N.vkCmdPipelineBarrier(cb, s, d, f, nm, m, nb, b, ni, i);
 }
 #define GB_HOOK(f) N.f = vk.f; if (N.f) vk.f = g_##f;
@@ -73,8 +83,9 @@ void vka_gbar_cb(VkCommandBuffer cb) { vkgb_reset(&G); atomic_store_explicit(&g_
 void vka_gbar_settle(VkCommandBuffer cb) { pre(cb, VKGB_C_WORK); }
 // A game barrier outside a draw pass (vka_exec.c OP_BARRIER): 1 = taken, 0 = the caller records the full barrier
 int vka_gbar_game(VkCommandBuffer cb, uint32_t bits) {
-    if (!cb || cb != atomic_load_explicit(&g_tcb, memory_order_relaxed) || vka_rp_is_open()) { GS.full++; return 0; }
-    if (!vkgb_game(&G, bits, VKA_ENV("DM_VK_BAR_NARROW", 1) != 0, &GS)) return 0;
+    if (!cb || cb != atomic_load_explicit(&g_tcb, memory_order_relaxed) || vka_rp_is_open()) { GS.full++; g_gb_full_rp++; return 0; }
+    int on = VKA_ENV("DM_VK_BAR_NARROW", 1) != 0;
+    if (!vkgb_game(&G, bits, on, &GS)) { if (!on) g_gb_full_off++; else g_gb_full_other++; return 0; }
     // The dispatches before it need no barrier of the host's after them ("Dispatch order"): this one is recorded before any other work
     { extern uint64_t vka_disp_cleared; VkCommandBuffer p = cb; if (atomic_compare_exchange_strong(&vka_disp_pend, &p, VK_NULL_HANDLE)) vka_disp_cleared++; }
     return 1;
@@ -82,9 +93,10 @@ int vka_gbar_game(VkCommandBuffer cb, uint32_t bits) {
 // The replay statistics line (vka_exec.c, every 300 frames)
 void vka_gbar_stats(char *b, size_t n, double frames) {
     vkgb_stats d = {GS.full - GS0.full, GS.narrow - GS0.narrow, GS.merged - GS0.merged, GS.settled - GS0.settled, GS.owed - GS0.owed, GS.indirect - GS0.indirect};
-    GS0 = GS;
+    uint64_t frp = g_gb_full_rp - g_gb_full_rp0, foth = g_gb_full_other - g_gb_full_other0, foff = g_gb_full_off - g_gb_full_off0, csk = g_gb_cs_kept - g_gb_cs_kept0;
+    GS0 = GS; g_gb_full_rp0 = g_gb_full_rp; g_gb_full_other0 = g_gb_full_other; g_gb_full_off0 = g_gb_full_off; g_gb_cs_kept0 = g_gb_cs_kept;
     if (frames <= 0 || !(d.full + d.narrow + d.merged)) { if (n) b[0] = 0; return; }
-    snprintf(b, n, "game barriers outside a draw pass per frame: %.1f full, %.1f compute-to-compute, %.1f merged; barriers before other work after them %.1f pending, %.1f owed, %.1f for indirect reads (DM_VK_BAR_NARROW)",
-             d.full / frames, d.narrow / frames, d.merged / frames, d.settled / frames, d.owed / frames, d.indirect / frames);
+    snprintf(b, n, "game barriers outside a draw pass per frame: %.1f full (rp %.1f other %.1f off %.1f), %.1f compute-to-compute, %.1f merged; barriers before other work after them %.1f pending, %.1f owed, %.1f for indirect reads; cs_kept %.1f (DM_VK_BAR_NARROW)",
+             d.full / frames, frp / frames, foth / frames, foff / frames, d.narrow / frames, d.merged / frames, d.settled / frames, d.owed / frames, d.indirect / frames, csk / frames);
 }
 #endif
