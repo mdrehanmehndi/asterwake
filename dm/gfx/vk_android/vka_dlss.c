@@ -167,6 +167,8 @@ static float gsr2_halton(uint32_t idx, uint32_t base) {
     return r;
 }
 
+#include "vka_sgsr2_2pass.inc"
+
 // Snapdragon GSR2 3-pass compute (vka_gsr2_spv.h, BSD-3-Clause) wired into an NDSR compute slot (DM_VK_NDSR=3).
 // Reuses GSR2's convert -> activate -> upscale -> RCAS pipeline with live scene depth (when matching render size),
 // Halton(2,3) jitter (DM_VK_NDSR_JITTER, default 16), and 0x3500 camera-cut resets. Zero-MV fallback image is used
@@ -175,6 +177,11 @@ int vka_dlss_ndsr_sgsr2(VkCommandBuffer cb, VkImageView cv, uint32_t iw, uint32_
     if (!cv || !dst || !iw || !ih || !ow || !oh || !dl_ready()) return 0;
     if (dst->f.kind || !blit_dst_ok(dst)) return 0;
     if (sq && !VKA_ENV("DM_VK_NDSR_SQ_GSR2", 1)) return 0;
+
+    if (VKA_ENV("DM_VK_SGSR2_2PASS", 0)) {
+        int r2 = s2_run_twopassfs(cb, cv, iw, ih, di, dst, ow, oh, sq, cam_reset, jitter_n);
+        if (r2) return r2;
+    }
 
     int f = 0, g;
     if (!(g = wimg_get(cb, &D.ycc, iw, ih)) || !(g = wimg_get(cb, &D.mdc, iw, ih))) return 0;

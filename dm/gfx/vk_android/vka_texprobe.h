@@ -46,7 +46,7 @@ static inline rc_victim *rc_take(rc_ring *r, rc_key key) {
 }
 
 // One hint covers [a,e) in each layer, not the skipped levels between. Charge whole pages even for partial edges.
-enum { RA_N = 256, RA_LEAD = 1 << 20, RA_GROUP = 8 };
+enum { RA_N = 256, RA_LEAD = 8 << 20, RA_GROUP = 32 };
 typedef struct { uintptr_t a, e, step; uint32_t n; uint64_t gen; } ra_range;
 typedef struct { ra_range r; uint64_t queued, started; unsigned bytes; int pending, group; } ra_hint;
 typedef struct { ra_hint h[RA_N]; unsigned bytes; } ra_book;
