@@ -168,6 +168,22 @@ def frame_step(ctx):
 
 FRAME_STEP = {'e0f3ccfaf50065ae4ea01eb5aeb13b1a': frame_step}
 
+# v131072 main: direct native mobile touch-camera injection sites (source parity for runtime trampolines
+# in dm/host/android/oot_touch_cam.c, invoked by loader.c with exact instruction verification so existing
+# main.patched.bin files work with zero .nup repack). Consumes atomic float deltas from dm_fps_state+0x48.
+TOUCH_CAM_SITES = {
+    'e0f3ccfaf50065ae4ea01eb5aeb13b1a': {
+        'orbit':        (0x0062536c, '1e290921', 'bd000fe0', 'ExecutePlayerCameraBase: s9=yaw_deg, s0=pitch_deg'),
+        'helper_pitch': (0x00623b2c, 'fc4307ea', 'd65f0fff', 'stick_delta_pitch ret: s0=pitch_deg (Aiming + 7 cameras)'),
+        'helper_yaw':   (0x00623edc, 'fc4307ea', 'd65f0fff', 'stick_delta_yaw ret: s0=yaw_deg (Aiming + 7 cameras)'),
+        'alt_yaw':      (0x027a2dbc, 'fc4307ea', 'd65f0fff', 'bit-0x2c orbit yaw ret: s0=yaw_deg'),
+        'alt_pitch':    (0x027a2e5c, 'fc4307ea', 'd65f0fff', 'bit-0x2c orbit pitch ret: s0=pitch_deg'),
+        'lock_branches': [0x00623b4c, 0x00623efc, 0x027a2ddc, 0x027a2e7c],
+        'aim_calls':     [(0x027a0620, 0x00623ac0), (0x027a0820, 0x00623e70)],
+        'zero_float':    0x03eee464,
+    },
+}
+
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [

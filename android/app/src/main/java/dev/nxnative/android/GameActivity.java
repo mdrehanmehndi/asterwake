@@ -1282,10 +1282,12 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
             runCtl = ctl == null || ctl.isEmpty() ? null : ctl;
             controls.setAspect(picAspect);
             controls.setPicture(runStretch = stretch, runPictureSize = picSize);
+            controls.applyTouchCamEnv(env);
             String[] args = {"nxhost", packDir.getPath()};
             nativeStartAttempted = true;
             int r = Native.start(args, env.toArray(new String[0]), log.getPath(), files.getPath());
             if (r != 0) throw new IOException("the host did not start (" + r + (r == -1 ? ": a start was already tried in this process" : "") + ")");
+            controls.pushTouchCamConfig();
             // Rumble (Game settings, Settings) once the host has its environment and the log (Native.start): its DM_RUMBLE / DM_RUMBLE_GAIN are read then, and the
             // setup lines reach the game's log. Pads registered before get their vibrator now
             if (Prefs.rumble(this, id)) { rumble = new Rumble(this); if (!rumble.start()) rumble = null; else for (int p : pads) rumble.route(p); }
@@ -1844,6 +1846,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
      * while the panel takes the controller (their releases go to the panel)
      */
     private void releaseGameInput() {
+        if (controls != null) controls.cancelTouchCamera();
         if (!input) return;
         for (Map.Entry<Integer, HashSet<Integer>> d : gameKeys.entrySet()) for (int k : d.getValue()) Native.key(d.getKey(), k, false);
         gameKeys.clear();
@@ -1980,6 +1983,7 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
     }
     private boolean resumedNow;
     @Override protected void onPause() {
+        if (controls != null) controls.cancelTouchCamera();
         trackPlayTime(false);
         resumedNow = false;
         lastWindowPresent = -1;

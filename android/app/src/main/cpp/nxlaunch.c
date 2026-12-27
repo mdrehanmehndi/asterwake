@@ -44,6 +44,10 @@ void nxhost_env_changed(void);
 #pragma weak nxhost_touch_controls_enable
 #pragma weak nxhost_touch_controls_set
 #pragma weak nxhost_touch_controls_state
+#pragma weak nxhost_touch_cam_delta
+#pragma weak nxhost_touch_cam_flush
+#pragma weak nxhost_touch_cam_config
+#pragma weak nxhost_touch_cam_active
 #pragma weak nxhost_motion_start
 #pragma weak nxhost_motion_stop
 #pragma weak nxhost_motion_rotation
@@ -390,8 +394,8 @@ JNIEXPORT jint JNICALL Java_dev_nxnative_android_Native_start(JNIEnv *env, jclas
         unsigned magic = 0, maj = 0, min = 0;
         nativeVerifyHotfixAbi(&magic, &maj, &min);
         fprintf(stderr, "[nxlaunch] hotfix ABI: magic=0x%08x version=%u.%u\n", magic, maj, min);
-        if (magic != 0x41574846u || maj != 1u) {
-            fprintf(stderr, "[RED] [nxlaunch] hotfix ABI mismatch (expected 0x41574846 v1.x): refusing start\n");
+        if (magic != 0x41574846u || maj != 2u) {
+            fprintf(stderr, "[RED] [nxlaunch] hotfix ABI mismatch (expected 0x41574846 v2.x): refusing start\n");
             return -4;
         }
     }
@@ -460,6 +464,20 @@ JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_touchControlsState(JNIEn
     nxhost_touch_controls_state(p, NXT_MAX, s);
     if (pressed) { int n = (*env)->GetArrayLength(env, pressed); if (n > NXT_MAX) n = NXT_MAX; (*env)->SetLongArrayRegion(env, pressed, 0, n, (const jlong *)p); }
     if (stick && (*env)->GetArrayLength(env, stick) >= 4) (*env)->SetFloatArrayRegion(env, stick, 0, 4, s);
+}
+JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_touchCamDelta(JNIEnv *env, jclass cls, jfloat dx_mm, jfloat dy_mm, jfloat dt_ms) {
+    (void)env; (void)cls; if (nxhost_touch_cam_delta) nxhost_touch_cam_delta(dx_mm, dy_mm, dt_ms);
+}
+JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_touchCamFlush(JNIEnv *env, jclass cls, jboolean count_as_locked) {
+    (void)env; (void)cls; if (nxhost_touch_cam_flush) nxhost_touch_cam_flush(count_as_locked);
+}
+JNIEXPORT void JNICALL Java_dev_nxnative_android_Native_touchCamConfig(JNIEnv *env, jclass cls, jboolean enabled, jfloat sx, jfloat sy,
+                                                                       jfloat aim, jfloat accel, jfloat smooth, jboolean invx, jboolean invy) {
+    (void)env; (void)cls;
+    if (nxhost_touch_cam_config) nxhost_touch_cam_config(enabled, sx, sy, aim, accel, smooth, invx, invy);
+}
+JNIEXPORT jboolean JNICALL Java_dev_nxnative_android_Native_touchCamActive(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls; return nxhost_touch_cam_active && nxhost_touch_cam_active() ? JNI_TRUE : JNI_FALSE;
 }
 // A gamepad's own accelerometer (m/s²) and gyroscope (rad/s), PadMotion.java. False: the host takes no controller motion (switched off, or an older host): the launcher stops reading
 JNIEXPORT jboolean JNICALL Java_dev_nxnative_android_Native_padMotion(JNIEnv *env, jclass cls, jint device, jfloat ax, jfloat ay, jfloat az, jfloat gx, jfloat gy, jfloat gz) {

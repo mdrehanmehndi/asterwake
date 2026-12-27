@@ -12,6 +12,13 @@
 #include "fps_profile_plan.h"
 #if PLAT_ANDROID
 #include "android/fiber_entry.h"
+#include "android/oot_touch_cam.h"
+__attribute__((weak)) int oot_touch_cam_want(const char *mod_name, const char *build_id, uint64_t fps_state_off, int nro) {
+    (void)mod_name; (void)build_id; (void)fps_state_off; (void)nro; return 0;
+}
+__attribute__((weak)) int oot_touch_cam_install(uint8_t *base, uint64_t text_end, uint64_t fps_state_off, uint8_t *code_page, size_t code_cap) {
+    (void)base; (void)text_end; (void)fps_state_off; (void)code_page; (void)code_cap; return 0;
+}
 #endif
 
 module_t *g_mod;
@@ -316,6 +323,9 @@ static const char *g_fps_mod;   // the module holding the state page (for the lo
 static unsigned g_oot_patches;
 static void install_fps_state(module_t *m) {
     size_t used = m->oot_patches ? 0x48 : 0x40;
+#if PLAT_ANDROID
+    if (oot_touch_cam_want(m->name, m->build_id, m->fps_state_off, m->nro)) used = OOT_TC_STATE_END;
+#endif
     if (m->fps_state_off + used > m->size || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
     g_oot_patches = m->oot_patches;
@@ -1011,6 +1021,7 @@ static size_t module_span(module_t *m, const char *dir) {   // what map_image ma
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
     struct stat st; if (stat(path, &st)) die("stat %s", path);
     size_t extra = fps_profile_select(m) ? 2 * FPW_AUX_PAGE : fpslocker_select(m, 0) == LOCKER_CLOCK ? 0x4000 : 0;
+    if (oot_touch_cam_want(m->name, m->build_id, m->fps_state_off, m->nro)) extra += 0x4000;
     return extra + (m->patch_off < 0 ? (size_t)-m->patch_off + m->image_size : ((size_t)st.st_size + 0x3FFF) & ~(size_t)0x3FFF);
 }
 static void arena_reserve(module_t *mods, int n, const char **mdir) {
@@ -1039,7 +1050,9 @@ static void map_image(module_t *m, const char *dir) {
     size_t sz; uint8_t *raw = slurp(path, &sz);
     int profile = fps_profile_select(m);
     enum fpslocker_method locker = profile ? LOCKER_OFF : fpslocker_select(m, 1);
-    size_t extra = profile ? 2 * FPW_AUX_PAGE : locker == LOCKER_CLOCK ? 0x4000 : 0;
+    int touch_cam = oot_touch_cam_want(m->name, m->build_id, m->fps_state_off, m->nro);
+    size_t base_extra = profile ? 2 * FPW_AUX_PAGE : locker == LOCKER_CLOCK ? 0x4000 : 0;
+    size_t extra = base_extra + (touch_cam ? 0x4000 : 0);
     if (m->patch_off < 0) {
         // Patch area before the base: file = the first part of the image (text + ro + data) + patch area; bss and the key page are anonymous zero pages. The gap from the patch area's end to the base is left inaccessible (PROT_NONE)
         // With a back patch area (patch_nso.py TWO) the file ends with it, BACK_LEN bytes, copied to BACK_OFF in the image
@@ -1053,6 +1066,12 @@ static void map_image(module_t *m, const char *dir) {
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
         free(raw); install_key_page(m); window_apply(m); shape_apply(m); fiber_pac_apply(m); pac_patch_text(m); rt_pool_apply(m); fpslocker_install(m, locker);
         if (profile) fps_profile_install(m);
+        int tc_ok = touch_cam ? oot_touch_cam_install(m->base, m->text_end, m->fps_state_off, m->base + m->size + base_extra, 0x4000) : 0;
+        if (tc_ok) {
+            if (mprotect(m->base + m->size + base_extra, 0x4000, PROT_READ | PROT_EXEC)) die("%s mprotect touch cam code", m->name);
+            plat_icache_invalidate(m->base, m->text_end);
+            plat_icache_invalidate(m->base + m->size + base_extra, 0x4000);
+        }
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
@@ -1065,6 +1084,12 @@ static void map_image(module_t *m, const char *dir) {
     if (m->base == MAP_FAILED) die("%s mmap", m->name);
     memcpy(m->base, raw, sz); free(raw); install_key_page(m); window_apply(m); shape_apply(m); fiber_pac_apply(m); pac_patch_text(m); rt_pool_apply(m); fpslocker_install(m, locker);
     if (profile) fps_profile_install(m);
+    int tc_ok = touch_cam ? oot_touch_cam_install(m->base, m->text_end, m->fps_state_off, m->base + m->size + base_extra, 0x4000) : 0;
+    if (tc_ok) {
+        if (mprotect(m->base + m->size + base_extra, 0x4000, PROT_READ | PROT_EXEC)) die("%s mprotect touch cam code", m->name);
+        plat_icache_invalidate(m->base, m->text_end);
+        plat_icache_invalidate(m->base + m->size + base_extra, 0x4000);
+    }
     uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
     if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
     uint64_t po = m->patch_off & ~0x3FFFull;

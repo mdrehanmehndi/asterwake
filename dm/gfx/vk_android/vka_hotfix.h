@@ -3,7 +3,7 @@
 #include <vulkan/vulkan_core.h>
 
 #define ASTERWAKE_HOTFIX_MAGIC 0x41574846u /* "AWHF" */
-#define ASTERWAKE_HOTFIX_ABI_MAJOR 1u
+#define ASTERWAKE_HOTFIX_ABI_MAJOR 2u
 #define ASTERWAKE_HOTFIX_ABI_MINOR 0u
 
 int nativeVerifyHotfixAbi(uint32_t *out_magic, uint32_t *out_major, uint32_t *out_minor);

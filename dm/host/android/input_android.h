@@ -41,6 +41,13 @@ NXHOST_API void nxhost_touch_controls_state(uint64_t *pressed, int max, float st
 // the default layout back. Touches held on the old layout are let go. Returns the number of controls now
 NXHOST_API int nxhost_touch_controls_set(const nxhost_touch_control *c, int n);
 
+// ---- Direct Native Touch Camera (ABI v2: OoT direct angular displacement, NOT stick spoofing) ----
+NXHOST_API void nxhost_touch_cam_delta(float dx_mm, float dy_mm, float dt_ms);
+NXHOST_API void nxhost_touch_cam_flush(bool count_as_locked);
+NXHOST_API void nxhost_touch_cam_config(bool enabled, float sens_x, float sens_y, float aim_scale,
+                                        float accel, float smooth, bool invert_x, bool invert_y);
+NXHOST_API bool nxhost_touch_cam_active(void);
+
 // ---- Motion ----
 // The phone's gyro and accelerometer through ASensorManager, at 100 Hz, as player 1's six-axis sensor, and phone shakes as DM_BTN_SHAKE. Start in onResume, stop in onPause.
 // DM_MOTION=0 or DM_PHONE_MOTION=0 leave the gyro off; DM_SHAKE_G sets the shake threshold (1.5 G)

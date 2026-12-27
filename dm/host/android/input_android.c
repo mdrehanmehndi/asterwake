@@ -6,7 +6,16 @@
 #include "../pad_slots.h"
 #include "../pad_join.h"
 #include "input_android.h"
+#include "oot_touch_cam.h"
 #include "pad_motion.h"
+
+__attribute__((weak)) void oot_touch_cam_feed(float dx_mm, float dy_mm, float dt_ms) { (void)dx_mm; (void)dy_mm; (void)dt_ms; }
+__attribute__((weak)) void oot_touch_cam_flush(int count_as_locked) { (void)count_as_locked; }
+__attribute__((weak)) void oot_touch_cam_config(int enabled, float sens_x, float sens_y, float aim_scale,
+                                                float accel, float smooth, int invert_x, int invert_y) {
+    (void)enabled; (void)sens_x; (void)sens_y; (void)aim_scale; (void)accel; (void)smooth; (void)invert_x; (void)invert_y;
+}
+__attribute__((weak)) int oot_touch_cam_active(void) { return 0; }
 #include <android/looper.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -231,7 +240,18 @@ void nxhost_touch_layout(float vw, float vh, float px, float py, float pw, float
 static void touch_release_all(void) {   // under g_mu
     if (!g_touch_init) return;
     nxin_touch_event(&g_touch, AM_CANCEL, 0, 0, 0); publish_touch_pad(); publish_fingers();
+    oot_touch_cam_flush(0);
 }
+void nxhost_touch_cam_delta(float dx_mm, float dy_mm, float dt_ms) {
+    if (g_held) { oot_touch_cam_flush(1); return; }
+    oot_touch_cam_feed(dx_mm, dy_mm, dt_ms);
+}
+void nxhost_touch_cam_flush(bool count_as_locked) { oot_touch_cam_flush(count_as_locked ? 1 : 0); }
+void nxhost_touch_cam_config(bool enabled, float sens_x, float sens_y, float aim_scale,
+                             float accel, float smooth, bool invert_x, bool invert_y) {
+    oot_touch_cam_config(enabled ? 1 : 0, sens_x, sens_y, aim_scale, accel, smooth, invert_x ? 1 : 0, invert_y ? 1 : 0);
+}
+bool nxhost_touch_cam_active(void) { return oot_touch_cam_active() != 0; }
 void nxhost_touch_controls_enable(bool on) {
     pthread_mutex_lock(&g_mu); touch_once();
     if (g_touch.enabled != on) { touch_release_all(); g_touch.enabled = on; }

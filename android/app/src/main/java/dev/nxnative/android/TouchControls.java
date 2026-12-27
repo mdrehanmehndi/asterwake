@@ -100,6 +100,112 @@ final class TouchControls extends View {
     private final Path path = new Path();
     private final RectF rect = new RectF();
 
+    // ---- Native direct touch camera (multi-touch pointer arbitration + DPI-normalized mm deltas) ----
+    private static final float STICK_GRAB = 1.4f, DPAD_GRAB = 1.3f;   // matches dm/host/android/input_map.c
+    private static final float CAM_JITTER_MM = 0.15f;
+    private boolean camEnabled = true, camRightOnly, camInvertX, camInvertY, camHideRStick;
+    private float camSensX = 3.2f, camSensY = 2.2f, camAimScale = 0.65f, camAccel = 0f, camSmooth = 0f;
+    private int activeCameraPointerId = MotionEvent.INVALID_POINTER_ID;
+    private float camLastX, camLastY, camJitterAccMm;
+    private long camLastTimeMs;
+    private boolean camMoving;
+
+    private float safeDpi(float v, float fallback) { return v >= 50f && v <= 1000f ? v : fallback; }
+
+    private void loadCamPrefs() {
+        SharedPreferences p = prefs();
+        camEnabled = p.getBoolean("cam_enabled", true);
+        camRightOnly = "right".equals(p.getString("cam_zone", "free"));
+        camSensX = p.getFloat("cam_sens_x", 3.2f);
+        camSensY = p.getFloat("cam_sens_y", 2.2f);
+        camAimScale = p.getFloat("cam_aim_scale", 0.65f);
+        camAccel = p.getFloat("cam_accel", 0f);
+        camSmooth = p.getFloat("cam_smooth", 0f);
+        camInvertX = p.getBoolean("cam_inv_x", false);
+        camInvertY = p.getBoolean("cam_inv_y", false);
+        camHideRStick = p.getBoolean("cam_hide_rstick", false);
+    }
+
+    private void saveCamPrefs() {
+        prefs().edit()
+                .putBoolean("cam_enabled", camEnabled)
+                .putString("cam_zone", camRightOnly ? "right" : "free")
+                .putFloat("cam_sens_x", camSensX)
+                .putFloat("cam_sens_y", camSensY)
+                .putFloat("cam_aim_scale", camAimScale)
+                .putFloat("cam_accel", camAccel)
+                .putFloat("cam_smooth", camSmooth)
+                .putBoolean("cam_inv_x", camInvertX)
+                .putBoolean("cam_inv_y", camInvertY)
+                .putBoolean("cam_hide_rstick", camHideRStick)
+                .commit();
+    }
+
+    /** Optional runtime overrides from hotfix.env / DM_TOUCH_CAM_* (called by GameActivity before pushTouchCamConfig). */
+    void applyTouchCamEnv(java.util.List<String> env) {
+        if (env == null) return;
+        for (String kv : env) {
+            if (kv.startsWith("DM_TOUCH_CAM=")) camEnabled = !"0".equals(kv.substring(13).trim());
+            else if (kv.startsWith("DM_TOUCH_CAM_ZONE=")) camRightOnly = "right".equalsIgnoreCase(kv.substring(18).trim());
+            else if (kv.startsWith("DM_TOUCH_CAM_SENS_X=")) camSensX = clampF(parseF(kv.substring(20), camSensX), 0.5f, 12.0f);
+            else if (kv.startsWith("DM_TOUCH_CAM_SENS_Y=")) camSensY = clampF(parseF(kv.substring(20), camSensY), 0.5f, 12.0f);
+            else if (kv.startsWith("DM_TOUCH_CAM_AIM_SCALE=")) camAimScale = clampF(parseF(kv.substring(23), camAimScale), 0.1f, 2.0f);
+            else if (kv.startsWith("DM_TOUCH_CAM_ACCEL=")) camAccel = clampF(parseF(kv.substring(19), camAccel), 0.0f, 2.0f);
+            else if (kv.startsWith("DM_TOUCH_CAM_SMOOTH=")) camSmooth = clampF(parseF(kv.substring(20), camSmooth), 0.0f, 0.3f);
+            else if (kv.startsWith("DM_TOUCH_CAM_INVERT_X=")) camInvertX = "1".equals(kv.substring(22).trim());
+            else if (kv.startsWith("DM_TOUCH_CAM_INVERT_Y=")) camInvertY = "1".equals(kv.substring(22).trim());
+            else if (kv.startsWith("DM_TOUCH_CAM_HIDE_RSTICK=")) camHideRStick = "1".equals(kv.substring(25).trim());
+        }
+        relayout();
+    }
+
+    private static float parseF(String s, float def) { try { return Float.parseFloat(s.trim()); } catch (RuntimeException e) { return def; } }
+    private static float clampF(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
+
+    void pushTouchCamConfig() {
+        if (!input) return;
+        Native.touchCamConfig(camEnabled, camSensX, camSensY, camAimScale, camAccel, camSmooth, camInvertX, camInvertY);
+    }
+
+    void cancelTouchCamera() {
+        activeCameraPointerId = MotionEvent.INVALID_POINTER_ID;
+        camMoving = false;
+        camJitterAccMm = 0f;
+        if (input) Native.touchCamFlush(false);
+    }
+
+    private boolean hitsControl(float x, float y) {
+        for (int i = 0; i < n; i++) {
+            float dx = x - cx[i], dy = y - cy[i];
+            float grab = kind[i] == STICK ? STICK_GRAB : kind[i] == DPAD ? DPAD_GRAB : 1.0f;
+            float lim = r[i] * grab;
+            if (dx * dx + dy * dy <= lim * lim) return true;
+        }
+        return false;
+    }
+
+    private boolean inCamZone(float x) {
+        return !camRightOnly || x >= getWidth() * 0.5f;
+    }
+
+    private void feedCameraSample(float x, float y, long eventTimeMs) {
+        android.util.DisplayMetrics dm = getResources().getDisplayMetrics();
+        float xdpi = safeDpi(dm.xdpi, dm.densityDpi);
+        float ydpi = safeDpi(dm.ydpi, dm.densityDpi);
+        float dxMm = (x - camLastX) * 25.4f / xdpi;
+        float dyMm = (y - camLastY) * 25.4f / ydpi;
+        float dtMs = Math.max(0.5f, (float) (eventTimeMs - camLastTimeMs));
+        camLastX = x;
+        camLastY = y;
+        camLastTimeMs = eventTimeMs;
+        if (!camMoving) {
+            camJitterAccMm += (float) Math.hypot(dxMm, dyMm);
+            if (camJitterAccMm < CAM_JITTER_MM) return;
+            camMoving = true;
+        }
+        if (dxMm != 0f || dyMm != 0f) Native.touchCamDelta(dxMm, dyMm, dtMs);
+    }
+
     TouchControls(Context c, boolean input) {
         super(c);
         this.input = input;
@@ -107,6 +213,7 @@ final class TouchControls extends View {
         scale = prefs().getFloat("scale", 1f);
         haptics = prefs().getBoolean("haptics", true);
         shown = prefs().getBoolean("shown", true);
+        loadCamPrefs();
         line.setStyle(Paint.Style.STROKE);
         text.setTextAlign(Paint.Align.CENTER);
         text.setFakeBoldText(true);
@@ -179,6 +286,7 @@ final class TouchControls extends View {
 
     private void apply() {
         if (input) Native.touchControlsEnable(active() && !editing);   // off: every touch in the picture is the game's touchscreen
+        if (!active() || editing || clean) cancelTouchCamera();
         Arrays.fill(pressed, 0); Arrays.fill(prev, 0); Arrays.fill(sticks, 0);
         invalidate();
     }
@@ -266,7 +374,7 @@ final class TouchControls extends View {
         groups(w, h, u);
         java.util.List<String> keys = new java.util.ArrayList<>();
         for (int i = 0; i < n; i++) keys.add(controlKey(i));
-        for (int i = 0; i < n; i++) hid[i] = hidden.contains(keys.get(i));
+        for (int i = 0; i < n; i++) hid[i] = hidden.contains(keys.get(i)) || (camEnabled && camHideRStick && kind[i] == STICK && stick[i] == 1);
         if (!editing) hideFromLayout();   // the editor keeps them (dimmed) so a tap can show them again; play leaves them out of the picture and of the host's layout
         tr = 10 * u; tx = w / 2f; ty = m + tr;   // small and faint (onDraw); its touch area is larger (onToggle)
         // The host's units: centres normalized to the view, radii in units of its height; a stick's grab ring is its own (input_map.c)
@@ -548,18 +656,49 @@ final class TouchControls extends View {
             case MotionEvent.ACTION_DOWN:
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int i = e.getActionIndex(), id = e.getPointerId(i);
-                if (toggleId < 0 && onToggle(e.getX(i), e.getY(i))) {
+                float px = e.getX(i), py = e.getY(i);
+                if (toggleId < 0 && onToggle(px, py)) {
                     toggleId = id; toggleLong = false;
                     postDelayed(longPress, 600);
                     if (haptics) performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                     return true;
                 }
-                send(act, id, e.getX(i), e.getY(i));
+                // Strict multi-touch arbitration: controls (buttons / left stick / dpad) ALWAYS get priority.
+                if (active() && camEnabled && input && !hitsControl(px, py)) {
+                    if (activeCameraPointerId == MotionEvent.INVALID_POINTER_ID && inCamZone(px)) {
+                        activeCameraPointerId = id;
+                        camLastX = px;
+                        camLastY = py;
+                        camLastTimeMs = e.getEventTime();
+                        camMoving = false;
+                        camJitterAccMm = 0f;
+                        return true;
+                    }
+                    // Ignore extra empty-space fingers while camera pointer is held (prevents palm/multi-finger jumps).
+                    if (activeCameraPointerId != MotionEvent.INVALID_POINTER_ID && inCamZone(px)) {
+                        return true;
+                    }
+                }
+                send(act, id, px, py);
                 break;
             }
-            case MotionEvent.ACTION_MOVE:
-                for (int i = 0; i < e.getPointerCount(); i++) if (e.getPointerId(i) != toggleId) send(act, e.getPointerId(i), e.getX(i), e.getY(i));
+            case MotionEvent.ACTION_MOVE: {
+                int camIdx = activeCameraPointerId != MotionEvent.INVALID_POINTER_ID
+                        ? e.findPointerIndex(activeCameraPointerId) : -1;
+                if (camIdx >= 0) {
+                    int hs = e.getHistorySize();
+                    for (int h = 0; h < hs; h++) {
+                        feedCameraSample(e.getHistoricalX(camIdx, h), e.getHistoricalY(camIdx, h), e.getHistoricalEventTime(h));
+                    }
+                    feedCameraSample(e.getX(camIdx), e.getY(camIdx), e.getEventTime());
+                }
+                for (int i = 0; i < e.getPointerCount(); i++) {
+                    int pid = e.getPointerId(i);
+                    if (pid == toggleId || pid == activeCameraPointerId) continue;
+                    send(act, pid, e.getX(i), e.getY(i));
+                }
                 break;
+            }
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_POINTER_UP: {
                 int i = e.getActionIndex(), id = e.getPointerId(i);
@@ -569,12 +708,20 @@ final class TouchControls extends View {
                     if (!toggleLong && onToggle(e.getX(i), e.getY(i))) toggle();
                     return true;
                 }
+                if (id == activeCameraPointerId) {
+                    activeCameraPointerId = MotionEvent.INVALID_POINTER_ID;
+                    camMoving = false;
+                    camJitterAccMm = 0f;
+                    if (act == MotionEvent.ACTION_UP) send(act, id, e.getX(i), e.getY(i));
+                    return true;
+                }
                 send(act, id, e.getX(i), e.getY(i));
                 break;
             }
             case MotionEvent.ACTION_CANCEL:
                 toggleId = -1;
                 removeCallbacks(longPress);
+                cancelTouchCamera();
                 send(act, 0, 0, 0);
                 break;
             default:
@@ -770,6 +917,67 @@ final class TouchControls extends View {
         ed.setText(Tx.s(dev.nxnative.android.R.string.game_edit_the_controls_layout));
         ed.setOnClickListener(v -> startEditLayout());
         box.addView(ed);
+
+        // ---- Native Touch Camera controls ----
+        TextView ch = new TextView(ctx);
+        ch.setText("Touch camera (direct 1:1 angular)");
+        ch.setPadding(0, Math.round(12 * getResources().getDisplayMetrics().density), 0, 0);
+        box.addView(ch);
+        CheckBox ce = new CheckBox(ctx), ciX = new CheckBox(ctx), ciY = new CheckBox(ctx), chR = new CheckBox(ctx);
+        ce.setText("Enable touch camera"); ce.setChecked(camEnabled);
+        ciX.setText("Invert X (yaw)"); ciX.setChecked(camInvertX);
+        ciY.setText("Invert Y (pitch)"); ciY.setChecked(camInvertY);
+        chR.setText("Hide virtual right stick"); chR.setChecked(camHideRStick);
+        RadioGroup zg = new RadioGroup(ctx); zg.setOrientation(RadioGroup.HORIZONTAL);
+        RadioButton zFree = new RadioButton(ctx), zRight = new RadioButton(ctx);
+        zFree.setId(4100); zFree.setText("Zone: Free");
+        zRight.setId(4101); zRight.setText("Zone: Right half");
+        zg.addView(zFree); zg.addView(zRight);
+        zg.check(camRightOnly ? 4101 : 4100);
+        TextView lxLbl = new TextView(ctx), lyLbl = new TextView(ctx), laLbl = new TextView(ctx), laccLbl = new TextView(ctx), lsmLbl = new TextView(ctx);
+        SeekBar sxBar = new SeekBar(ctx), syBar = new SeekBar(ctx), saBar = new SeekBar(ctx), saccBar = new SeekBar(ctx), ssmBar = new SeekBar(ctx);
+        sxBar.setMax(115); sxBar.setProgress(Math.round((camSensX - 0.5f) * 10f));   // 0.5..12.0 deg/mm
+        syBar.setMax(115); syBar.setProgress(Math.round((camSensY - 0.5f) * 10f));   // 0.5..12.0 deg/mm
+        saBar.setMax(190); saBar.setProgress(Math.round((camAimScale - 0.1f) * 100f)); // 0.1..2.0
+        saccBar.setMax(200); saccBar.setProgress(Math.round(camAccel * 100f));       // 0.0..2.0
+        ssmBar.setMax(30); ssmBar.setProgress(Math.round(camSmooth * 100f));         // 0.0..0.3
+        Runnable camLabels = () -> {
+            lxLbl.setText(String.format(java.util.Locale.ROOT, "Horizontal sensitivity: %.1f deg/mm", camSensX));
+            lyLbl.setText(String.format(java.util.Locale.ROOT, "Vertical sensitivity: %.1f deg/mm", camSensY));
+            laLbl.setText(String.format(java.util.Locale.ROOT, "Aim multiplier: %.2fx", camAimScale));
+            laccLbl.setText(String.format(java.util.Locale.ROOT, "Flick acceleration: %.2f", camAccel));
+            lsmLbl.setText(String.format(java.util.Locale.ROOT, "Smoothing: %.2f", camSmooth));
+        };
+        camLabels.run();
+        Runnable camApply = () -> { saveCamPrefs(); pushTouchCamConfig(); };
+        ce.setOnCheckedChangeListener((b, v) -> { camEnabled = v; if (!v) cancelTouchCamera(); relayout(); camApply.run(); });
+        ciX.setOnCheckedChangeListener((b, v) -> { camInvertX = v; camApply.run(); });
+        ciY.setOnCheckedChangeListener((b, v) -> { camInvertY = v; camApply.run(); });
+        chR.setOnCheckedChangeListener((b, v) -> { camHideRStick = v; relayout(); camApply.run(); });
+        zg.setOnCheckedChangeListener((g, id) -> { camRightOnly = (id == 4101); saveCamPrefs(); });
+        SeekBar.OnSeekBarChangeListener camLive = new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar b, int v, boolean user) {
+                camSensX = 0.5f + sxBar.getProgress() / 10f;
+                camSensY = 0.5f + syBar.getProgress() / 10f;
+                camAimScale = 0.1f + saBar.getProgress() / 100f;
+                camAccel = saccBar.getProgress() / 100f;
+                camSmooth = ssmBar.getProgress() / 100f;
+                camLabels.run();
+                camApply.run();
+            }
+            @Override public void onStartTrackingTouch(SeekBar b) {}
+            @Override public void onStopTrackingTouch(SeekBar b) {}
+        };
+        sxBar.setOnSeekBarChangeListener(camLive); syBar.setOnSeekBarChangeListener(camLive);
+        saBar.setOnSeekBarChangeListener(camLive); saccBar.setOnSeekBarChangeListener(camLive);
+        ssmBar.setOnSeekBarChangeListener(camLive);
+        box.addView(ce); box.addView(zg);
+        box.addView(lxLbl); box.addView(sxBar);
+        box.addView(lyLbl); box.addView(syBar);
+        box.addView(laLbl); box.addView(saBar);
+        box.addView(laccLbl); box.addView(saccBar);
+        box.addView(lsmLbl); box.addView(ssmBar);
+        box.addView(ciX); box.addView(ciY); box.addView(chR);
     }
 
     /** Whether GameActivity keeps the newest log lines over the picture once the game draws (off by default; the settings dialog's last box) */
