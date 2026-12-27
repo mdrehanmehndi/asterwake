@@ -3079,8 +3079,8 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
                 in.saver_budget = target_budget;
                 g_img_saver.budget = target_budget;
             }
-            uint64_t swap_cap_mib = swap_mib >= 800 ? 700 : swap_mib >= 400 ? 850 : (1100 - ((swap_mib - 160) * 250) / 240);
-            int want_keep = swap_mib >= 600 ? 30 : swap_mib >= 300 ? 60 : 120;
+            uint64_t swap_cap_mib = swap_mib >= 800 ? 900 : swap_mib >= 400 ? 1050 : (1200 - ((swap_mib - 160) * 150) / 240);
+            int want_keep = frames < 300 ? 300 : frames;
             if (want_keep != frames) {
                 frames = want_keep;
                 in.recent_bytes = img_used_bytes(cur_frame, (uint64_t)frames);
@@ -3090,7 +3090,7 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
             uint64_t recalc_cap = vktl_saver_cap(&in);
             uint64_t eff_cap = swap_cap_mib * VKTL_MIB;
             if (recalc_cap && recalc_cap < eff_cap) eff_cap = recalc_cap;
-            uint64_t hard_floor = img_ws_bytes(cur_frame);
+            uint64_t hard_floor = g_img_saver.keep > img_ws_bytes(cur_frame) ? g_img_saver.keep : img_ws_bytes(cur_frame);
             if (eff_cap < hard_floor) eff_cap = hard_floor;
             if (!g_img_saver.cap || eff_cap < g_img_saver.cap) g_img_saver.cap = eff_cap;
             if (!swap_clamped) {
@@ -3844,7 +3844,7 @@ static void vka_tex_prune_locked(void) {
     // DM_VK_IMG_DIAG: what keeps each image from this pass, by the first rule that keeps it and frames since it was drawn (prune_blk_log). Since 484 (e8v, 2026-12-11:
     // 469 MiB counted evictable at death, but the light atlases a pool slot names never are)
     int once_pf = g_park_once_bytes && vktl_park_once_pressure(cfg.saver, g_img_tight, saver_due) ? park_frames() : 0;
-    uint64_t shield_win = (g_img_saver.swap >> 20) >= 300 ? 180 : VKTL_SHIELD_WINDOW;
+    uint64_t shield_win = VKTL_SHIELD_WINDOW;
     unsigned rc_start = g_rc.at;
     int dg = VKA_ENVF("DM_VK_IMG_DIAG", 0.0) > 0;
     if (dg) memset(g_pblk, 0, sizeof g_pblk);
