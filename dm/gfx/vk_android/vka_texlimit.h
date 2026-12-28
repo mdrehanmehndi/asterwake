@@ -408,4 +408,29 @@ static inline double vktl_psi_field(const char *b, const char *key) {
 }
 #define VKTL_PSI_SOME "some avg10="
 #define VKTL_PSI_FULL "full avg10="
+
+// Swap2-Native v0.2.0.2 (035e66d): major-fault stand-in for PSI some avg10 when /proc/pressure/memory is denied by SELinux.
+// Each major fault is treated as VKTL_FAULT_US of stall, smoothed as a 10 s exponential average (dt / (10 + dt)).
+#define VKTL_FAULT_US 20.0
+static inline double vktl_fault_psi(double prev, uint64_t dfaults, double dt_s) {
+    if (dt_s <= 0) return prev;
+    double inst = (double)dfaults / dt_s * VKTL_FAULT_US * 1e-4;
+    if (inst > 100.0) inst = 100.0;
+    double a = dt_s / (10.0 + dt_s);
+    return prev + (inst - prev) * a;
+}
+
+// Alpine v2.0.840: faster low-RAM and emergency eviction budgets so slow frames under tight memory don't starve prune.
+#define VKTL_LOW_AVAIL (2048 * VKTL_MIB)
+static inline uint64_t vktl_prune_budget_ns(int ms, int critical, int new_target) {
+    return ms > 0 && !critical && !new_target ? (uint64_t)ms * 1000000ull : 0;
+}
+static inline int vktl_low_ms(int ms, int low_ms, uint64_t mem_avail) {
+    return ms > 0 && low_ms > ms && mem_avail && mem_avail < VKTL_LOW_AVAIL ? low_ms : ms;
+}
+static inline uint64_t vktl_emerg_budget_ns(uint64_t budget_ns, uint64_t mem_avail, uint64_t emerg) {
+    if (!budget_ns || !emerg || !mem_avail || mem_avail >= emerg) return budget_ns;
+    uint64_t b = mem_avail < emerg / 2 ? 250000000ull : 10000000ull;
+    return b > budget_ns ? b : budget_ns;
+}
 #endif

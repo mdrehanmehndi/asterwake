@@ -2845,6 +2845,17 @@ static uint64_t img_used_bytes(uint64_t cur_frame, uint64_t frames) {   // calle
 }
 static uint64_t img_ws_bytes(uint64_t cur_frame) { return img_used_bytes(cur_frame, VKTL_WS_FRAMES); }
 static int g_img_tight;   // RAM saver Strong out of RAM at the last limit update (vklr_tight)
+static uint64_t g_img_avail;   // last MemAvailable reading (vktl_low_ms / vktl_emerg_budget_ns)
+// Swap2-Native v0.2.0.2 (035e66d): fallback memory-pressure signal from RUSAGE_SELF major faults when /proc/pressure/memory is unreadable.
+static double fault_some10(uint64_t now) {
+    static uint64_t last_n, last_ns; static double avg;
+    struct rusage u = {0};
+    if (getrusage(RUSAGE_SELF, &u)) return -1;
+    uint64_t n = (uint64_t)u.ru_majflt;
+    if (last_ns && now > last_ns && n >= last_n) avg = vktl_fault_psi(avg, n - last_n, (now - last_ns) / 1e9);
+    last_n = n; last_ns = now;
+    return avg;
+}
 static _Atomic int g_kind_due;   // DM_VK_IMG_DIAG with Strong out of RAM: the breakdown of the images at the next frame
 static int img_pressed(void) { return g_psi.pressed || g_img_tight; }
 static int img_ahead_armed(void) { return img_pressed() || (g_img_saver.swap >> 20) > 200; }
@@ -2986,8 +2997,18 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
         if (fd >= 0) { char buf[2048]; ssize_t n = read(fd, buf, sizeof buf - 1); close(fd);
                        if (n > 0) { buf[n] = 0; in.mem_total = meminfo_kb(buf, "MemTotal:") << 10; in.mem_avail = meminfo_kb(buf, "MemAvailable:") << 10; } }
         in.fb_bytes = img_fb_bytes();   // (vktl_fb_counted: off MemAvailable in the RAM rule only)
-        // Memory pressure (vktl_pressure_limit): /proc/pressure/memory, read before the limit so the reserve rule and the pressure term decide on the same state
-        if (cfg.psi) psi_read(&in.psi_some10, NULL);
+        // Memory pressure (vktl_pressure_limit): /proc/pressure/memory, read before the limit so the reserve rule and the pressure term decide on the same state.
+        // Swap2-Native v0.2.0.2: if SELinux denies /proc/pressure/memory, fall back to process major faults (DM_OPT_SWAP_EVICT=1, DM_VK_IMG_FAULTS=1).
+        if (cfg.psi) {
+            psi_read(&in.psi_some10, NULL);
+            if (in.psi_some10 < 0 && VKA_ENV("DM_OPT_SWAP_EVICT", 1) && VKA_ENV("DM_VK_IMG_FAULTS", 1)) {
+                in.psi_some10 = fault_some10(tnow);
+                static _Atomic int flog;
+                if (!atomic_exchange(&flog, 1))
+                    VLOG("image cache: /proc/pressure/memory unavailable; using RUSAGE_SELF major-fault swap-pressure fallback (DM_OPT_SWAP_EVICT=0 disables)");
+            }
+        }
+        if (in.mem_avail) g_img_avail = in.mem_avail;
     }
     if (env <= 0 || (saver && !gpu_source)) {
         uint32_t heap = V.local_type < V.memp.memoryTypeCount ? V.memp.memoryTypes[V.local_type].heapIndex : 0;
@@ -3788,6 +3809,11 @@ static void vka_tex_prune_locked(void) {
     // evictions go on in the next frames until the target is reached; the cache is over its limit by what was made meanwhile
     static uint64_t prune_frame, prune_ns; static int base_more, saver_more;
     uint64_t budget_ns = (uint64_t)VKA_ENV("DM_VK_PRUNE_MS", 0) * 1000000ull, t_prune = 0;
+    if (VKA_ENV("DM_OPT_SWAP_EVICT", 1)) {
+        int emerg_mb = VKA_ENV("DM_VK_IMG_EMERG_MB", 512);
+        budget_ns = vktl_prune_budget_ns(vktl_low_ms(VKA_ENV("DM_VK_PRUNE_MS", 0), VKA_ENV("DM_VK_IMG_LOW_MS", 0), g_img_avail), g_img_tight, 0);
+        if (emerg_mb > 0) budget_ns = vktl_emerg_budget_ns(budget_ns, g_img_avail, (uint64_t)emerg_mb << 20);
+    }
     if (!budget_ns) base_more = saver_more = 0;
     uint64_t base_target = vktl_target(g_img_base_lim, g_img_keep, &cfg, pressed);
     int base_due = vktl_prune_due(total_bytes, g_img_base_lim, base_target, base_more);
