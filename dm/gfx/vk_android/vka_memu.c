@@ -19,7 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <time.h>
 #include <unistd.h>
+
+static inline uint64_t memu_now_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec; }
 
 uint64_t vka_memu_n_batches, vka_memu_n_draws, vka_memu_n_splits, vka_memu_n_skip, vka_memu_n_pack64, vka_memu_n_pack64_skip;
 extern uint64_t vka_memu_n_cross, vka_memu_n_dropped, vka_memu_n_nbar, vka_memu_n_cond, vka_memu_n_cskip, vka_memu_n_soa, vka_memu_n_soa_no, vka_memu_n_vcut;   // vka_memu_draw.inc
@@ -190,6 +193,7 @@ static arena g_ar[NARENA]; static int g_cur = -1;
 // with every submission on the one queue (V.q) that takes in the earlier submissions' draws too. A larger arena replaces it; the old one is freed once the
 // submissions recorded before have finished (g_old)
 static struct { VkBuffer buf; VkDeviceMemory mem; uint32_t words; } g_big;
+static uint64_t g_big_shrink_ns, g_big_shrink_peak;   // Alpine v2.0.854: shrink-back tracking (DM_OPT_GRASS_MEM / DM_VK_MESH_ARENA_COMPACT)
 enum { NOLD = 16 };
 static struct { VkBuffer buf; VkDeviceMemory mem; uint64_t fence; uint32_t words; } g_old[NOLD];
 static uint64_t g_last_fence; static uint32_t g_grow;   // the latest submission that took an arena; the old way's next size (DM_VK_MESH_EMU_PREDICT=0)
@@ -224,6 +228,7 @@ static void harvest(uint64_t done, uint32_t start, uint32_t maxw, int predict, c
         if (!a->cp || a->used || a->seen || a->fence > done) continue;
         a->seen = 1;
         uint64_t asked = a->cp[VKA_MEMU_CTL_ASKED]; int s = a->slot;
+        if (asked > g_big_shrink_peak) g_big_shrink_peak = asked;
         g_wg_mesh += a->cp[VKA_MEMU_CTL_MESH_WG]; g_wg_task += a->cp[VKA_MEMU_CTL_TASK_WG]; g_words += asked;   // (every word handed out is written: whole vertex slots, every index)
         g_dem[s] = vka_memu_size_seen(g_dem[s], asked);
         { int c = atomic_load_explicit(&g_bcap, memory_order_relaxed), used = a->bcap ? a->bcap : 128, n = VKA_ENV("DM_VK_MESH_EMU_RESET", 1) ? vka_memu_cap_after(c, asked, maxw, used) : c;   // (handed out across the submission: fewer draws a batch would not make it fit)
@@ -332,9 +337,37 @@ int vka_memu_arena(VkCommandBuffer cb, VkBuffer *buf, VkBuffer *ctl, uint32_t *c
         if (k < 0) { VRED_ONCE("mesh draws through compute: more than %d submissions in flight with them; the draws of this one are skipped", NARENA); return 0; }
         arena *a = &g_ar[k];
         if (!predict) { want = g_big.words > start ? g_big.words : start; if (g_grow > want) want = g_grow; }
-        if (g_big.words < want) { uint32_t q = g_big.words + g_big.words / 4; if (q > want) want = q < maxw ? q : maxw; }
+        if (g_big.words < want) {
+            uint32_t q = g_big.words + g_big.words / 4; if (q > want) want = q < maxw ? q : maxw;
+            g_big_shrink_ns = 0; g_big_shrink_peak = 0;
+        }
         if (g_big.words < want && !big_grow(want) && !g_big.buf) {   // (no larger one: the one there draws, and only what overflows it is lost and counted)
             VRED_ONCE("mesh draws through compute: no arena of %.0f MiB; the mesh draws are skipped", want / 262144.0); return 0; }
+        // Alpine v2.0.854 arena compact (DM_OPT_GRASS_MEM=1 / DM_VK_MESH_ARENA_COMPACT=1): shrink an oversized shared arena
+        // back down in 8 MiB steps (2M words) with 4 MiB headroom (1M words) after a transient spike once peak demand stays
+        // <= half its size for DM_VK_MESH_ARENA_SHRINK_MS (default 10000 ms). Retires old buffer to g_old[] with no GPU wait.
+        if (g_big.buf && g_big.words > start && VKA_ENV("DM_OPT_GRASS_MEM", 1) && VKA_ENV("DM_VK_MESH_ARENA_COMPACT", 1)) {
+            int shrink_ms = VKA_ENV("DM_VK_MESH_ARENA_SHRINK_MS", 10000);
+            uint32_t step = 2u << 20, headroom = 1u << 20;
+            uint64_t want_w = g_big_shrink_peak ? g_big_shrink_peak + headroom : (uint64_t)start;
+            uint32_t target = (uint32_t)(((want_w + step - 1) / step) * step);
+            if (target < start) target = start;
+            if (target > maxw) target = maxw;
+            if (shrink_ms > 0 && g_big_shrink_peak * 2 <= g_big.words && target < g_big.words) {
+                uint64_t now = memu_now_ns();
+                if (!g_big_shrink_ns) g_big_shrink_ns = now;
+                else if (now - g_big_shrink_ns >= (uint64_t)shrink_ms * 1000000ull) {
+                    uint32_t was = g_big.words;
+                    if (big_grow(target)) {
+                        static _Atomic int nsh;
+                        if (atomic_fetch_add(&nsh, 1) < 16)
+                            VLOG("mesh draws through compute: arena shrunk %.1f -> %.1f MiB (peak %.1f MiB over %d ms; DM_OPT_GRASS_MEM=0 disables)",
+                                 was / 262144.0, target / 262144.0, g_big_shrink_peak / 262144.0, shrink_ms);
+                    }
+                    g_big_shrink_ns = 0; g_big_shrink_peak = 0;
+                }
+            } else { g_big_shrink_ns = 0; g_big_shrink_peak = 0; }
+        } else { g_big_shrink_ns = 0; g_big_shrink_peak = 0; }
         if (!arena_ctl(a)) { VRED_ONCE("mesh draws through compute: no control buffer; the mesh draws are skipped"); return 0; }
         a->words = g_big.words;
         a->used = 1; a->seen = 0; a->grow = 0; a->prof_n = 0; a->slot = slot; a->frame = f; g_cur = k; fresh = 1; a->bcap = vka_memu_batch_cap();

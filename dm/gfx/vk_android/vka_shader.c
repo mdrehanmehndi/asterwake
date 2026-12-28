@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <malloc.h>
 #include <time.h>
 #include "vka_mixed_binding.h"
 
@@ -1108,28 +1109,48 @@ VkShaderModule vka_shader_tex_module(vka_shader *s, const vka_texmod_key *key) {
 int vka_shader_tex_ok(vka_shader *s, const vka_texmod_key *key) { vka_texmod_key k = tex_key(key); MOD_ASK(tex_find(s->tex, &k), vka_shader_tex_module(s, &k)) }
 
 // A build's hold on its shaders. The last unpin destroys every module of the shader, g_mu held: no build has a handle of it then, and one that begins pins first
-static void slot_drop(vka_mh *h) { VkShaderModule m = vka_mh_take(h); if (m) vk.vkDestroyShaderModule(V.dev, m, NULL); }
-static void mods_drop(vka_shader *s) {
-    for (size_t i = 0; i < sizeof s->mods / sizeof *s->mods; i++) if (s->mods[i]) { vk.vkDestroyShaderModule(V.dev, s->mods[i], NULL); s->mods[i] = VK_NULL_HANDLE; }
-    if (s->gs_claim) { vk.vkDestroyShaderModule(V.dev, s->gs_claim, NULL); s->gs_claim = VK_NULL_HANDLE; }
-    for (int i = 0; i < 2; i++) if (s->frz[i]) { vk.vkDestroyShaderModule(V.dev, s->frz[i], NULL); s->frz[i] = VK_NULL_HANDLE; }
-    for (struct vka_vinmod *v = s->vin; v; v = v->next) slot_drop(&v->h);
-    for (struct vka_vinmod *v = s->fout; v; v = v->next) slot_drop(&v->h);
-    for (struct vka_imgmod *v = s->img; v; v = v->next) slot_drop(&v->h);
-    for (struct vka_texmod *v = s->tex; v; v = v->next) slot_drop(&v->h);
-    for (struct vka_gslink *v = s->gslink; v; v = v->next) slot_drop(&v->h);
+static size_t slot_drop(vka_mh *h) { VkShaderModule m = vka_mh_take(h); if (m) { vk.vkDestroyShaderModule(V.dev, m, NULL); return 1; } return 0; }
+static size_t mods_drop(vka_shader *s) {
+    size_t nd = 0;
+    for (size_t i = 0; i < sizeof s->mods / sizeof *s->mods; i++) if (s->mods[i]) { vk.vkDestroyShaderModule(V.dev, s->mods[i], NULL); s->mods[i] = VK_NULL_HANDLE; nd++; }
+    if (s->gs_claim) { vk.vkDestroyShaderModule(V.dev, s->gs_claim, NULL); s->gs_claim = VK_NULL_HANDLE; nd++; }
+    for (int i = 0; i < 2; i++) if (s->frz[i]) { vk.vkDestroyShaderModule(V.dev, s->frz[i], NULL); s->frz[i] = VK_NULL_HANDLE; nd++; }
+    for (struct vka_vinmod *v = s->vin; v; v = v->next) nd += slot_drop(&v->h);
+    for (struct vka_vinmod *v = s->fout; v; v = v->next) nd += slot_drop(&v->h);
+    for (struct vka_imgmod *v = s->img; v; v = v->next) nd += slot_drop(&v->h);
+    for (struct vka_texmod *v = s->tex; v; v = v->next) nd += slot_drop(&v->h);
+    for (struct vka_gslink *v = s->gslink; v; v = v->next) nd += slot_drop(&v->h);
+    return nd;
 }
 void vka_shader_pin(vka_shader *const *sh, int n) {
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < n; i++) if (sh[i]) vka_mh_pin(&sh[i]->pins);
     pthread_mutex_unlock(&g_mu);
 }
+// Swap2-Native v0.2.4 bonus: return freed allocator pages to Android after bulk module drops (>= 64 modules).
+// Gated by DM_OPT_SHADER_GC_30S (default 1) and DM_VK_PREWARM_PURGE (default 1). Called outside g_mu.
+static _Atomic size_t g_mod_drop_acc;
 // ponytail: a shader several queued builds share is made again for each; a short grace list of given-back shaders if a start's prewarm time shows it
 void vka_shader_unpin(vka_shader *const *sh, int n) {
-    int rel = rel_on();
+    int rel = rel_on(); size_t dropped = 0;
     pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < n; i++) if (sh[i] && vka_mh_unpin(&sh[i]->pins) && rel && !sh[i]->own_mod) mods_drop(sh[i]);
+    for (int i = 0; i < n; i++) if (sh[i] && vka_mh_unpin(&sh[i]->pins) && rel && !sh[i]->own_mod) dropped += mods_drop(sh[i]);
     pthread_mutex_unlock(&g_mu);
+    if (dropped && VKA_ENV("DM_OPT_SHADER_GC_30S", 1) && VKA_ENV("DM_VK_PREWARM_PURGE", 1)) {
+        size_t acc = atomic_fetch_add_explicit(&g_mod_drop_acc, dropped, memory_order_relaxed) + dropped;
+        if (acc >= 64 && atomic_compare_exchange_strong_explicit(&g_mod_drop_acc, &acc, 0, memory_order_relaxed, memory_order_relaxed)) {
+            int purged = 0;
+#ifdef M_PURGE_ALL
+            purged = mallopt(M_PURGE_ALL, 0);
+#endif
+#ifdef M_PURGE
+            if (!purged) purged = mallopt(M_PURGE, 0);
+#endif
+            static _Atomic unsigned nlog;
+            if (purged && atomic_fetch_add_explicit(&nlog, 1, memory_order_relaxed) < 8)
+                VLOG("shader modules: purged freed allocator pages after %zu dropped modules (DM_OPT_SHADER_GC_30S=0 disables)", acc);
+        }
+    }
 }
 // A new shader of key from L (not in the table yet)
 static vka_shader *make_new(const vka_shlib *L, uint64_t key, int private_parent) {
