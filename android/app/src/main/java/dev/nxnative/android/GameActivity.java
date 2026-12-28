@@ -1504,39 +1504,43 @@ public final class GameActivity extends Activity implements SurfaceHolder.Callba
      * journaled by the host (plat_android.c) and recovered at the next start (SaveStore.recover). Home's card comes back to Recents (GameReturn.homeInRecents)
      * for a frontend's game, whose end shows no Home to do it. Twice (end(), then its onDestroy) is harmless
      */
+    private static Thread endFlush;   // (one per process: endProcess runs at end() and again at onDestroy; both poll it without blocking the main thread)
     private void endProcess() {
         ThorLowerScreen.release(this);   // (an end through onDestroy: the cover goes first, as at end())
         Companion.finish();
         ExitWatch.stopped();   // once per process: the player's end, not one to tell as unexpected
         GameReturn.homeInRecents(this, true);
+        // Alpine v2.0.840: run suspend + clean pipeline-cache flush off the main/UI thread so explicit Stop never triggers an ANR.
+        // Wait for the flush thread via Handler polling (up to END_FLUSH_MS) before killing the process.
+        synchronized (GameActivity.class) {
+            if (endFlush == null && started) {
+                endFlush = new Thread(() -> {
+                    try {
+                        Native.lifecycle(1);
+                        Native.lifecycle(6);
+                    } catch (Throwable ignored) { }
+                }, "nx-end-flush");
+                endFlush.start();
+            }
+        }
         // On its own handler: onDestroy clears ui's callbacks. The delay lets Android take the finish first, as end() always did; the kill then waits up to END_COVER_MS
-        // for the Thor's lower-screen cover to go (ThorLowerScreen.coverGone): taken down with the process, its window stayed the system's lower-screen keyboard target
+        // for the Thor's lower-screen cover to go (ThorLowerScreen.coverGone), and up to END_FLUSH_MS for nx-end-flush to finish.
         Handler h = new Handler(Looper.getMainLooper());
-        long until = android.os.SystemClock.uptimeMillis() + END_COVER_MS;
+        long coverUntil = android.os.SystemClock.uptimeMillis() + END_COVER_MS;
+        long flushUntil = android.os.SystemClock.uptimeMillis() + END_FLUSH_MS;
         h.postDelayed(new Runnable() {
             @Override public void run() {
-                if (!ThorLowerScreen.coverGone() && android.os.SystemClock.uptimeMillis() < until) { h.postDelayed(this, 50); return; }
-                saveBeforeEnd();
+                long now = android.os.SystemClock.uptimeMillis();
+                if (!ThorLowerScreen.coverGone() && now < coverUntil) { h.postDelayed(this, 50); return; }
+                Thread f; synchronized (GameActivity.class) { f = endFlush; }
+                if (f != null && f.isAlive() && now < flushUntil) { h.postDelayed(this, 100); return; }
                 android.os.Process.killProcess(android.os.Process.myPid());
             }
         }, 300);
     }
 
     private static final long END_COVER_MS = 2000;
-
-    private static final long END_SAVE_MS = 3000;
-    /**
-     * The host's background step before the kill, off screen: graphics drained and the pipeline cache saved (vka_pso_save(1)). onStop may not come before the kill, and a
-     * cache over 32 MiB is not saved on a schedule in play (DM_VK_PCACHE_SAVE_BIG_S: a 376 MB save stalled 4 frames), so without it Stop kept none of the pipelines made in
-     * play until the next boot hold made them again. On its own thread, waited for at most END_SAVE_MS: a save cut off by the kill leaves the old cache whole (written to a
-     * snapshot, renamed when complete). Twice (end(), then onDestroy) is harmless: the host's step does nothing when it is already in the background
-     */
-    private void saveBeforeEnd() {
-        if (!started) return;
-        Thread save = new Thread(() -> Native.lifecycle(1), "end-save");
-        save.start();
-        try { save.join(END_SAVE_MS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-    }
+    private static final long END_FLUSH_MS = 8000;
 
     /**
      * Every game ends on Home's screen, a frontend's too (the user's choice, 2026-11-27: a frontend's game used to end on the frontend, which on the Thor's

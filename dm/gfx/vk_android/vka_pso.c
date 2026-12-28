@@ -2178,11 +2178,13 @@ static void prep_arm(void) {
 // hold is over. The suspend (mtl_drain) pauses the prewarm threads until the game submits again, which this submission cannot do while it waits: so once the app is
 // no longer suspended (dm_guest_suspended, seen at two checks in a row: the suspend pauses the threads before it suspends the guest), they are resumed here
 int dm_guest_suspended(void) __attribute__((weak));
+#define VKA_ST_SLOW_S 600   // Alpine v2.0.840: cap single-thread prepare at 10 min; the rest resumes next start
 void vka_pso_prepare_hold(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, prep_arm);
     if (!atomic_load_explicit(&g_prep, memory_order_acquire)) return;
-    int awake = 0; uint64_t purged = now_ns();
+    int awake = 0; uint64_t purged = now_ns(), got_ns = purged;
+    uint32_t got = atomic_load(&g_pw_checked) + atomic_load(&g_hc_checked) + atomic_load(&g_pred_checked);
     pthread_mutex_lock(&g_prep_mu);
     while (atomic_load(&g_prep)) {
         if (now_ns() - purged >= 5000000000ull) { mallopt(M_PURGE, 0); purged = now_ns(); }   // (as hold_give_back: the compiles' freed heap, 0.5-0.7 GB, also while more compile)
@@ -2191,7 +2193,33 @@ void vka_pso_prepare_hold(void) {
             pthread_mutex_unlock(&g_prep_mu); prep_end(st != VKPG_HOLD_ON ? PREP_WHY[st] : NULL); pthread_mutex_lock(&g_prep_mu);
             if (!atomic_load(&g_prep)) break;   // (else boot predictions are compiling: the last to return ends it, pred_leave, or DM_VK_PREDICT_STOP_MS passes)
         }
-        if (atomic_load(&g_pso_paused) && dm_guest_suspended && !dm_guest_suspended()) { if (++awake >= 2) { vka_pso_pause(0); awake = 0; } } else awake = 0;
+        int paused = atomic_load(&g_pso_paused);
+        if (paused && dm_guest_suspended && !dm_guest_suspended()) { if (++awake >= 2) { vka_pso_pause(0); awake = 0; } } else awake = 0;
+        // Alpine v2.0.840 Prepare guards (DM_OPT_PREPARE_GUARD=1):
+        // - DM_VK_PREPARE_STALL_S (default 180 s): bail out if no shader completes while active.
+        // - Single-thread cap (ST_SLOW_S = 600 s when DM_VK_PREPARE_MAX_S is unset): resume remaining work next start.
+        if (paused) {
+            uint64_t t = now_ns();
+            struct timespec w; clock_gettime(CLOCK_REALTIME, &w); w.tv_sec++;
+            pthread_cond_timedwait(&g_prep_cv, &g_prep_mu, &w);
+            uint64_t d = now_ns() - t; g_prep_t0 += d; got_ns += d;
+            continue;
+        }
+        if (VKA_ENV("DM_OPT_PREPARE_GUARD", 1)) {
+            uint32_t g = atomic_load(&g_pw_checked) + atomic_load(&g_hc_checked) + atomic_load(&g_pred_checked);
+            int stall = VKA_ENV("DM_VK_PREPARE_STALL_S", 180);
+            uint64_t t = now_ns();
+            if (g != got) { got = g; got_ns = t; }
+            else if (stall > 0 && t - got_ns >= (uint64_t)stall * 1000000000ull) {
+                uint32_t tot = g_pw_target + atomic_load(&g_hc_total) + atomic_load(&g_pred_total);
+                VRED("prepare: no shader finished for %d s at %u of %u: the game goes on without the rest (DM_VK_PREPARE_STALL_S, DM_OPT_PREPARE_GUARD=0 disables)", stall, g, tot);
+                pthread_mutex_unlock(&g_prep_mu); prep_end("a compile that does not finish"); return;
+            }
+            if (!VKA_ENV("DM_VK_PREPARE_MAX_S", 0) && g_pw_threads == 1 && t - g_prep_t0 >= (uint64_t)VKA_ST_SLOW_S * 1000000000ull) {
+                VLOG("prepare: single-thread cap (%d s) reached; the rest will resume next start (DM_OPT_PREPARE_GUARD=0 disables)", VKA_ST_SLOW_S);
+                pthread_mutex_unlock(&g_prep_mu); prep_end("single-thread prepare cap reached"); return;
+            }
+        }
         struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
         if (!atomic_load(&g_pred_stop)) ts.tv_sec++;
         else if ((ts.tv_nsec += 100000000) >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
