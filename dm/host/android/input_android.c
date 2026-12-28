@@ -16,6 +16,8 @@ __attribute__((weak)) void oot_touch_cam_config(int enabled, float sens_x, float
     (void)enabled; (void)sens_x; (void)sens_y; (void)aim_scale; (void)accel; (void)smooth; (void)invert_x; (void)invert_y;
 }
 __attribute__((weak)) int oot_touch_cam_active(void) { return 0; }
+__attribute__((weak)) int vka_cap_btn_touch(int action, int id, float nx, float ny) { (void)action; (void)id; (void)nx; (void)ny; return 0; }
+__attribute__((weak)) void vka_cap_btn_note_cam_feed(uint64_t now_ns_val) { (void)now_ns_val; }
 #include <android/looper.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -226,6 +228,7 @@ void nxhost_input_deadzone(float dz) { pthread_mutex_lock(&g_mu); g_dz = dz < 0 
 void nxhost_input_touch(int action, int id, float x, float y) {
     pthread_mutex_lock(&g_mu); touch_once();
     if (g_held) { pthread_mutex_unlock(&g_mu); return; }
+    if (vka_cap_btn_touch(action, id, x, y)) { pthread_mutex_unlock(&g_mu); return; }
     int r = nxin_touch_event(&g_touch, action, id, x, y);
     if (r & 1) publish_touch_pad();
     if (r & 2) publish_fingers();
@@ -244,6 +247,7 @@ static void touch_release_all(void) {   // under g_mu
 }
 void nxhost_touch_cam_delta(float dx_mm, float dy_mm, float dt_ms) {
     if (g_held) { oot_touch_cam_flush(1); return; }
+    vka_cap_btn_note_cam_feed(now_ns());
     oot_touch_cam_feed(dx_mm, dy_mm, dt_ms);
 }
 void nxhost_touch_cam_flush(bool count_as_locked) { oot_touch_cam_flush(count_as_locked ? 1 : 0); }

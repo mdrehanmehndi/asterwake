@@ -22,6 +22,7 @@
 #include "vka_present_fit.h"
 #include "vka_rcgpu.h"
 #include "vka_ovl.h"
+#include "vka_cap_btn.h"
 #include "../../host/companion.h"
 #include "../../host/audio_sync.h"
 #include <android/native_window.h>
@@ -659,6 +660,209 @@ static void ovl_draw(VkCommandBuffer cb, unsigned k, uint32_t idx) {
     if (atomic_load(&g_ostate) == 0) { atomic_store(&g_ostate, 1); VLOGQ(present, "overlay: drawn by the present (DM_VK_OVERLAY=0: the launcher's views)"); }
 }
 
+// ---------- On-demand CAP button overlay (Option B: DM_CAP_OVERLAY_BTN=1) ----------
+enum { CAP_OVL_W = 132, CAP_OVL_H = 56 };
+static struct {
+    int failed, fresh, last_state;
+    VkImage img; VkDeviceMemory mem; VkImageView view;
+    VkBuffer buf[NFRAME]; VkDeviceMemory bmem[NFRAME]; void *map[NFRAME];
+    VkPipeline pipe; VkFormat fmt; VkDescriptorPool pool; VkDescriptorSet set;
+} g_cap_ovl = {.last_state = -1};
+
+static void cap_btn_glyph(char ch, uint8_t rows[7]) {
+    static const uint8_t g_C[7] = {0x0e,0x11,0x10,0x10,0x10,0x11,0x0e};
+    static const uint8_t g_A[7] = {0x0e,0x11,0x11,0x1f,0x11,0x11,0x11};
+    static const uint8_t g_P[7] = {0x1e,0x11,0x11,0x1e,0x10,0x10,0x10};
+    static const uint8_t g_S[7] = {0x0f,0x10,0x10,0x0e,0x01,0x01,0x1e};
+    static const uint8_t g_V[7] = {0x11,0x11,0x11,0x11,0x11,0x0a,0x04};
+    static const uint8_t g_E[7] = {0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f};
+    static const uint8_t g_D[7] = {0x1c,0x12,0x11,0x11,0x11,0x12,0x1c};
+    static const uint8_t g_R[7] = {0x1e,0x11,0x11,0x1e,0x14,0x12,0x11};
+    static const uint8_t g_DOT[7] = {0x00,0x00,0x00,0x00,0x00,0x0c,0x0c};
+    const uint8_t *src = NULL;
+    switch (ch) {
+    case 'C': src = g_C; break; case 'A': src = g_A; break; case 'P': src = g_P; break;
+    case 'S': src = g_S; break; case 'V': src = g_V; break; case 'E': src = g_E; break;
+    case 'D': src = g_D; break; case 'R': src = g_R; break; case '.': src = g_DOT; break;
+    default: break;
+    }
+    if (src) memcpy(rows, src, 7); else memset(rows, 0, 7);
+}
+
+static inline void cap_put_pm(uint8_t *dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    dst[0] = (uint8_t)((r * a + 127) / 255);
+    dst[1] = (uint8_t)((g * a + 127) / 255);
+    dst[2] = (uint8_t)((b * a + 127) / 255);
+    dst[3] = a;
+}
+
+static void cap_btn_raster(uint8_t *px, int state) {
+    uint8_t bg_r = 16, bg_g = 20, bg_b = 26, bg_a = 155;
+    uint8_t bd_r = 255, bd_g = 255, bd_b = 255, bd_a = 195;
+    uint8_t tx_r = 255, tx_g = 255, tx_b = 255, tx_a = 240;
+    const char *label = "CAP";
+    if (state == CAP_BTN_WRITING) {
+        bg_r = 217; bg_g = 130; bg_b = 16; bg_a = 220;
+        bd_r = 255; bd_g = 235; bd_b = 170; bd_a = 245;
+        tx_r = 255; tx_g = 255; tx_b = 255; tx_a = 255;
+        label = "CAP..";
+    } else if (state == CAP_BTN_DONE) {
+        bg_r = 24; bg_g = 168; bg_b = 88; bg_a = 220;
+        bd_r = 200; bd_g = 255; bd_b = 220; bd_a = 245;
+        tx_r = 255; tx_g = 255; tx_b = 255; tx_a = 255;
+        label = "SAVED";
+    } else if (state == CAP_BTN_ERR) {
+        bg_r = 200; bg_g = 40; bg_b = 40; bg_a = 225;
+        bd_r = 255; bd_g = 195; bd_b = 195; bd_a = 245;
+        tx_r = 255; tx_g = 255; tx_b = 255; tx_a = 255;
+        label = "ERR";
+    }
+    memset(px, 0, (size_t)CAP_OVL_W * CAP_OVL_H * 4);
+    const float rad = 16.0f, bw = 2.5f;
+    for (int y = 0; y < CAP_OVL_H; y++) {
+        for (int x = 0; x < CAP_OVL_W; x++) {
+            float fx = (float)x + 0.5f, fy = (float)y + 0.5f;
+            float cx = fx < rad ? rad : fx > CAP_OVL_W - rad ? CAP_OVL_W - rad : fx;
+            float cy = fy < rad ? rad : fy > CAP_OVL_H - rad ? CAP_OVL_H - rad : fy;
+            float dx = fx - cx, dy = fy - cy;
+            float d = sqrtf(dx * dx + dy * dy);
+            uint8_t *dst = px + ((size_t)y * CAP_OVL_W + x) * 4;
+            if (d <= rad - bw) cap_put_pm(dst, bg_r, bg_g, bg_b, bg_a);
+            else if (d <= rad) cap_put_pm(dst, bd_r, bd_g, bd_b, bd_a);
+        }
+    }
+    int len = (int)strlen(label);
+    const int sc = 3, gw = 5 * sc, gh = 7 * sc, gap = sc;
+    int tw = len * gw + (len - 1) * gap;
+    int ox = (CAP_OVL_W - tw) / 2, oy = (CAP_OVL_H - gh) / 2;
+    for (int i = 0; i < len; i++) {
+        uint8_t rows[7]; cap_btn_glyph(label[i], rows);
+        int gx = ox + i * (gw + gap);
+        for (int r = 0; r < 7; r++) {
+            for (int c = 0; c < 5; c++) {
+                if (!(rows[r] & (1u << (4 - c)))) continue;
+                for (int sy = 0; sy < sc; sy++) for (int sx = 0; sx < sc; sx++) {
+                    int xx = gx + c * sc + sx, yy = oy + r * sc + sy;
+                    if (xx >= 0 && xx < CAP_OVL_W && yy >= 0 && yy < CAP_OVL_H)
+                        cap_put_pm(px + ((size_t)yy * CAP_OVL_W + xx) * 4, tx_r, tx_g, tx_b, tx_a);
+                }
+            }
+        }
+    }
+}
+
+static int cap_btn_place(int pre, int W, int H, int ew, int eh, int dx, int dy, int bw, int bh, vko_draw *o) {
+    if (dx < 0) { bw += dx; dx = 0; }
+    if (dy < 0) { bh += dy; dy = 0; }
+    if (dx + bw > ew) bw = ew - dx;
+    if (dy + bh > eh) bh = eh - dy;
+    if (bw <= 0 || bh <= 0) return 0;
+    int a, b, c, d, e, f;
+    switch (pre) {
+    case VKO_ROT90:  o->x = W - (dy + bh); o->y = dx; o->w = bh; o->h = bw; a = 0; b = 1; e = 0; c = -1; d = 0; f = 1; break;
+    case VKO_ROT270: o->x = dy; o->y = H - (dx + bw); o->w = bh; o->h = bw; a = 0; b = -1; e = 1; c = 1; d = 0; f = 0; break;
+    case VKO_ROT180: o->x = W - (dx + bw); o->y = H - (dy + bh); o->w = bw; o->h = bh; a = -1; b = 0; e = 1; c = 0; d = -1; f = 1; break;
+    default:         o->x = dx; o->y = dy; o->w = bw; o->h = bh; a = 1; b = 0; e = 0; c = 0; d = 1; f = 0; break;
+    }
+    o->pc[0] = (float)a; o->pc[1] = (float)b; o->pc[2] = (float)c;
+    o->pc[3] = (float)d; o->pc[4] = (float)e; o->pc[5] = (float)f;
+    return 1;
+}
+
+static int cap_btn_init(void) {
+    if (g_cap_ovl.img) return 1;
+    if (g_cap_ovl.failed) return 0;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
+        .extent = {CAP_OVL_W, CAP_OVL_H, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+    VkResult r = vk.vkCreateImage(V.dev, &ci, NULL, &g_cap_ovl.img);
+    VkMemoryRequirements mr = {0}; if (!r) vk.vkGetImageMemoryRequirements(V.dev, g_cap_ovl.img, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+        .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0)};
+    if (!r && ai.memoryTypeIndex == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (!r) r = vk.vkAllocateMemory(V.dev, &ai, NULL, &g_cap_ovl.mem);
+    if (!r) r = vk.vkBindImageMemory(V.dev, g_cap_ovl.img, g_cap_ovl.mem, 0);
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = g_cap_ovl.img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_UNORM, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    if (!r) r = vk.vkCreateImageView(V.dev, &vi, NULL, &g_cap_ovl.view);
+    VkDeviceSize bsz = (VkDeviceSize)CAP_OVL_W * CAP_OVL_H * 4;
+    for (int k = 0; k < NFRAME && !r; k++) {
+        VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bsz, .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+        r = vk.vkCreateBuffer(V.dev, &bi, NULL, &g_cap_ovl.buf[k]);
+        VkMemoryRequirements br = {0}; if (!r) vk.vkGetBufferMemoryRequirements(V.dev, g_cap_ovl.buf[k], &br);
+        VkMemoryAllocateInfo ba = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = br.size,
+            .memoryTypeIndex = vka_mem_type(br.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+        if (!r && ba.memoryTypeIndex == UINT32_MAX) r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (!r) r = vk.vkAllocateMemory(V.dev, &ba, NULL, &g_cap_ovl.bmem[k]);
+        if (!r) r = vk.vkBindBufferMemory(V.dev, g_cap_ovl.buf[k], g_cap_ovl.bmem[k], 0);
+        if (!r) r = vk.vkMapMemory(V.dev, g_cap_ovl.bmem[k], 0, VK_WHOLE_SIZE, 0, &g_cap_ovl.map[k]);
+    }
+    if (!r && !g_cap_ovl.pool) {
+        VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+        VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &ps};
+        r = vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &g_cap_ovl.pool);
+        VkDescriptorSetAllocateInfo sa = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_cap_ovl.pool, .descriptorSetCount = 1, .pSetLayouts = &g_rot.dsl};
+        if (!r) r = vk.vkAllocateDescriptorSets(V.dev, &sa, &g_cap_ovl.set);
+    }
+    if (r) {
+        VRED("[capbtn] overlay init failed: %d", r);
+        g_cap_ovl.failed = 1;
+        return 0;
+    }
+    VkDescriptorImageInfo ii = {g_rot.samp[1], g_cap_ovl.view, VK_IMAGE_LAYOUT_GENERAL};   // linear for clean pill scaling
+    VkWriteDescriptorSet wr = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_cap_ovl.set, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+    vk.vkUpdateDescriptorSets(V.dev, 1, &wr, 0, NULL);
+    g_cap_ovl.fresh = 1;
+    g_cap_ovl.last_state = -1;
+    LOG("[capbtn] overlay ready (DM_CAP_OVERLAY_BTN=1, rect=%.3f..%.3f x %.3f..%.3f)",
+        CAP_BTN_NX0, CAP_BTN_NX1, CAP_BTN_NY0, CAP_BTN_NY1);
+    return 1;
+}
+
+static void cap_btn_draw(VkCommandBuffer cb, unsigned k, uint32_t idx) {
+    if (!vka_cap_btn_enabled() || g_cap_ovl.failed || !g_sview[idx] || !rot_ready(g_swap_fmt)) return;
+    if (!g_cap_ovl.pipe || g_cap_ovl.fmt != g_swap_fmt) {
+        if (g_cap_ovl.pipe) { vka_queue_idle(); rk.vkDestroyPipeline(V.dev, g_cap_ovl.pipe, NULL); g_cap_ovl.pipe = VK_NULL_HANDLE; }
+        VkResult r = rot_pipeline(g_swap_fmt, 1, &g_cap_ovl.pipe);
+        if (r) { g_cap_ovl.pipe = VK_NULL_HANDLE; g_cap_ovl.failed = 1; VRED("[capbtn] pipeline failed: %d", r); return; }
+        g_cap_ovl.fmt = g_swap_fmt;
+    }
+    if (!cap_btn_init()) return;
+    int st = vka_cap_btn_state();
+    if (st != g_cap_ovl.last_state) {
+        cap_btn_raster((uint8_t *)g_cap_ovl.map[k], st);
+        VkBufferImageCopy rg = {0, CAP_OVL_W, CAP_OVL_H, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {CAP_OVL_W, CAP_OVL_H, 1}};
+        vka_img_barrier(cb, g_cap_ovl.img, VK_IMAGE_ASPECT_COLOR_BIT, g_cap_ovl.fresh ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+        g_cap_ovl.fresh = 0;
+        vk.vkCmdCopyBufferToImage(cb, g_cap_ovl.buf[k], g_cap_ovl.img, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        vka_barrier(cb);
+        g_cap_ovl.last_state = st;
+    }
+    int ew = (int)(rot_quarter(g_pre) ? g_ext.height : g_ext.width);
+    int eh = (int)(rot_quarter(g_pre) ? g_ext.width : g_ext.height);
+    int dx = (int)(CAP_BTN_NX0 * ew + 0.5f), dy = (int)(CAP_BTN_NY0 * eh + 0.5f);
+    int bw = (int)((CAP_BTN_NX1 - CAP_BTN_NX0) * ew + 0.5f), bh = (int)((CAP_BTN_NY1 - CAP_BTN_NY0) * eh + 0.5f);
+    vko_draw d;
+    if (!cap_btn_place((int)g_pre, (int)g_ext.width, (int)g_ext.height, ew, eh, dx, dy, bw, bh, &d)) return;
+    vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = g_sview[idx],
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{d.x, d.y}, {(uint32_t)d.w, (uint32_t)d.h}},
+        .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca};
+    vk.vkCmdBeginRendering(cb, &ri);
+    rk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_cap_ovl.pipe);
+    rk.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_rot.lay, 0, 1, &g_cap_ovl.set, 0, NULL);
+    VkViewport v = {(float)d.x, (float)d.y, (float)d.w, (float)d.h, 0, 1};
+    VkRect2D sc = {{d.x, d.y}, {(uint32_t)d.w, (uint32_t)d.h}};
+    rk.vkCmdPushConstants(cb, g_rot.lay, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof d.pc, d.pc);
+    rk.vkCmdSetViewport(cb, 0, 1, &v);
+    rk.vkCmdSetScissor(cb, 0, 1, &sc);
+    rk.vkCmdDraw(cb, 3, 1, 0, 0);
+    vk.vkCmdEndRendering(cb);
+    vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+}
+
 static void swap_destroy(int surface_too) {
     if (!V.dev) return;
     vka_queue_idle();
@@ -988,6 +1192,7 @@ static int present_one(const pq_item *it, int generated) {
     if (blit >= 0) vka_img_barrier(cb, g_simg[idx], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     companion_frame_tick(it->ticket);
     ovl_draw(cb, k, idx);   // the launcher's overlay over the picture (generated frames too)
+    cap_btn_draw(cb, k, idx);   // on-demand CAP button overlay (DM_CAP_OVERLAY_BTN=1)
     if (!it->src) vka_ctl_shot_record(cb, im, g_pfmt, cx, cy, cw, ch);   // the game's own frames only
     vk.vkEndCommandBuffer(cb);
     VkSemaphore ws[2] = {g_fr[k].acq, V.tl}; uint64_t wv[2] = {0, fence}; VkPipelineStageFlags st[2] = {VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT};   // the image's first barrier is ALL_COMMANDS

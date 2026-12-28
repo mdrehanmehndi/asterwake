@@ -9,16 +9,21 @@
 // The path's folder is made when missing. A capture is game data: it stays on the phone or in the game's work folder, never in the repository
 #if defined(__ANDROID__)
 #include "vka_capture.h"
+#include "vka_cap_btn.h"
 #include "vka_tf.h"
 #include "../nvn/nvn_hmap.h"
 #include "../../host/plat/plat.h"
 #include <errno.h>
 #include <math.h>
 #include <libgen.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
+#include <unistd.h>
 #include <zlib.h>
 
 #ifndef MIN
@@ -215,7 +220,7 @@ static double g_cap_at_s;               // @seconds: the frame is chosen at the 
 static char g_cap_path[1024];
 static int g_cap_active, g_cap_done, g_cap_failed;
 static uint32_t g_cap_submit, g_cap_cur_submit;
-static uint64_t g_cap_presents;
+static _Atomic uint64_t g_cap_presents;
 static cap_writer g_cap_w;
 static uint64_t g_cap_gone, g_cap_nostore, g_cap_ns, g_cap_unmapped, g_cap_segs, g_cap_tex_bytes, g_cap_tex_n, g_cap_tex_skip;
 typedef struct { uint64_t lo, size; uint32_t kind, pending; uint64_t *hash; } cap_region;
@@ -231,7 +236,61 @@ static treg_seen *g_cap_treg0[2]; static int g_cap_ntreg0[2]; static samp_par *g
 static char g_cap_where[96]; static const uint8_t *g_cap_where_base, *g_cap_orig;
 #define CAP_WHERE(base, ...) (snprintf(g_cap_where, sizeof g_cap_where, __VA_ARGS__), g_cap_where_base = (const uint8_t *)(base))
 
+// ---------- On-demand overlay button state (Option B: DM_CAP_OVERLAY_BTN=1) ----------
+static pthread_mutex_t g_cap_btn_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_btn_state;                 // CAP_BTN_*
+static _Atomic uint64_t g_btn_flash_until_ns;   // DONE/ERR auto-clear deadline
+static _Atomic int g_btn_arm_req;               // 1: waiting for nvn_cap_present to arm next frame
+static _Atomic int g_btn_active;                // 1: capturing a button-triggered frame
+static _Atomic uint64_t g_btn_last_cam_ns;      // last [touchcam] drag sample timestamp
+static int g_btn_ptr = -1;                      // pointer id seen on ACTION_DOWN inside rect
+static char g_btn_path[1024];
+
+extern _Atomic uint32_t vka_env_gen;
+int vka_cap_btn_enabled(void) {
+    static _Atomic uint32_t s_gen;
+    static _Atomic int s_on;
+    uint32_t g = atomic_load_explicit(&vka_env_gen, memory_order_relaxed);
+    if (g != atomic_load_explicit(&s_gen, memory_order_relaxed)) {
+        const char *e = getenv("DM_CAP_OVERLAY_BTN");
+        int on = e && atoi(e) != 0;
+        atomic_store_explicit(&s_on, on, memory_order_relaxed);
+        atomic_store_explicit(&s_gen, g, memory_order_relaxed);
+        return on;
+    }
+    return atomic_load_explicit(&s_on, memory_order_relaxed);
+}
+
+int vka_cap_btn_state(void) {
+    int st = atomic_load_explicit(&g_btn_state, memory_order_relaxed);
+    if (st == CAP_BTN_DONE || st == CAP_BTN_ERR) {
+        uint64_t until = atomic_load_explicit(&g_btn_flash_until_ns, memory_order_relaxed);
+        if (until && now_ns() >= until) {
+            int exp = st;
+            if (atomic_compare_exchange_strong_explicit(&g_btn_state, &exp, CAP_BTN_IDLE, memory_order_relaxed, memory_order_relaxed))
+                return CAP_BTN_IDLE;
+        }
+    }
+    return st;
+}
+
+void vka_cap_btn_note_cam_feed(uint64_t now_ns_val) {
+    atomic_store_explicit(&g_btn_last_cam_ns, now_ns_val, memory_order_relaxed);
+}
+
+static void cap_btn_set_flash(int st, uint64_t dur_ms) {
+    atomic_store_explicit(&g_btn_flash_until_ns, now_ns() + dur_ms * 1000000ull, memory_order_relaxed);
+    atomic_store_explicit(&g_btn_state, st, memory_order_release);
+}
+
+static void cap_btn_finish_err(const char *path, uint64_t size, const char *reason) {
+    LOG("[RED] [capbtn] failed path=%s size=%llu reason=%s", path && *path ? path : "-", (unsigned long long)size, reason ? reason : "unknown");
+    atomic_store_explicit(&g_btn_active, 0, memory_order_release);
+    cap_btn_set_flash(CAP_BTN_ERR, 2500);
+}
+
 static int nvn_cap_enabled(void) {
+    if (atomic_load_explicit(&g_btn_active, memory_order_acquire)) return g_cap_frame > 0 && !g_cap_done;
     if (g_cap_frame >= 0) return (g_cap_frame > 0 || g_cap_at_s > 0) && !g_cap_done;
     g_cap_frame = 0;
     const char *e = getenv("DM_NVN_CAPTURE"); int f = 0, n = 0, used = 0; double s = 0;
@@ -567,16 +626,142 @@ static void mkdir_p(const char *path) {   // the capture's folder
     for (char *p = d + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(d, 0777); *p = '/'; }
     mkdir(d, 0777);
 }
+static void mkdir_p_dir(const char *dir) {
+    char d[1024]; strlcpy(d, dir, sizeof d);
+    size_t n = strlen(d);
+    while (n > 1 && d[n - 1] == '/') d[--n] = 0;
+    for (char *p = d + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(d, 0777); *p = '/'; }
+    mkdir(d, 0777);
+}
+static void cap_reset_session(void) {
+    for (uint32_t i = 0; i < g_cap_nreg; i++) free(g_cap_reg[i].hash);
+    free(g_cap_reg); g_cap_reg = NULL; g_cap_nreg = 0;
+    free(g_cap_rid); g_cap_rid = NULL; g_cap_nrid = 0;
+    nvn_hm_clear(&g_cap_tex, NULL);
+    nvn_hm_clear(&g_cap_prog, NULL);
+    nvn_hm_clear(&g_cap_dpol, NULL);
+    nvn_hm_clear(&g_cap_sync, NULL);
+    nvn_hm_clear(&g_cap_pool, NULL);
+    nvn_hm_clear(&g_cap_seg, NULL);
+    nvn_hm_clear(&g_cap_read, NULL);
+    nvn_hm_clear(&g_cap_img, NULL);
+    g_cap_tobj.n = g_cap_pobj.n = g_cap_progb.n = g_cap_dpolb.n = g_cap_kind.n = 0;
+    for (int h = 0; h < 2; h++) {
+        free(g_cap_treg0[h]); g_cap_treg0[h] = NULL; g_cap_ntreg0[h] = 0;
+        free(g_cap_sreg0[h]); g_cap_sreg0[h] = NULL;
+        free(g_cap_sreg0_ok[h]); g_cap_sreg0_ok[h] = NULL; g_cap_nsreg0[h] = 0;
+    }
+    g_cap_nseg = 0;
+    g_cap_active = g_cap_failed = g_cap_no_read = 0;
+    g_cap_submit = g_cap_cur_submit = 0;
+    g_cap_ntex = g_cap_nprog = g_cap_ndpol = g_cap_nsync = g_cap_npool = 0;
+    g_cap_gone = g_cap_nostore = g_cap_ns = g_cap_unmapped = g_cap_segs = g_cap_tex_bytes = g_cap_tex_n = g_cap_tex_skip = 0;
+    g_cap_where[0] = 0; g_cap_where_base = g_cap_orig = NULL;
+}
+
+int vka_cap_btn_trigger(void) {
+    if (!vka_cap_btn_enabled()) return 0;
+    pthread_mutex_lock(&g_cap_btn_mu);
+    if (vka_cap_btn_state() != CAP_BTN_IDLE) {
+        pthread_mutex_unlock(&g_cap_btn_mu);
+        return 0;
+    }
+    const char *dir = getenv("DM_CAP_OUT_DIR");
+    if (!dir || !*dir) dir = "/storage/emulated/0/Download/cap";
+    char clean_dir[900];
+    strlcpy(clean_dir, dir, sizeof clean_dir);
+    size_t dn = strlen(clean_dir);
+    while (dn > 1 && clean_dir[dn - 1] == '/') clean_dir[--dn] = 0;
+    mkdir_p_dir(clean_dir);
+
+    struct statvfs sv;
+    if (statvfs(clean_dir, &sv) != 0) {
+        char why[64]; snprintf(why, sizeof why, "statvfs_errno_%d", errno);
+        pthread_mutex_unlock(&g_cap_btn_mu);
+        cap_btn_finish_err(clean_dir, 0, why);
+        return 0;
+    }
+    uint64_t free_bytes = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+    if (free_bytes < CAP_BTN_MIN_FREE_BYTES) {
+        char why[64]; snprintf(why, sizeof why, "low_space_%lluMB_lt_10240MB", (unsigned long long)(free_bytes >> 20));
+        pthread_mutex_unlock(&g_cap_btn_mu);
+        cap_btn_finish_err(clean_dir, 0, why);
+        return 0;
+    }
+
+    time_t now = time(NULL);
+    struct tm tmv;
+    localtime_r(&now, &tmv);
+    char stamp[32];
+    strftime(stamp, sizeof stamp, "%Y%m%d_%H%M%S", &tmv);
+    char out_path[1024];
+    snprintf(out_path, sizeof out_path, "%s/oot_%s.cap", clean_dir, stamp);
+    for (int suf = 2; access(out_path, F_OK) == 0 && suf < 1000; suf++) {
+        snprintf(out_path, sizeof out_path, "%s/oot_%s_%d.cap", clean_dir, stamp, suf);
+    }
+    strlcpy(g_btn_path, out_path, sizeof g_btn_path);
+    atomic_store_explicit(&g_btn_state, CAP_BTN_WRITING, memory_order_release);
+    atomic_store_explicit(&g_btn_arm_req, 1, memory_order_release);
+    pthread_mutex_unlock(&g_cap_btn_mu);
+    LOG("[capbtn] started path=%s free_mb=%llu", out_path, (unsigned long long)(free_bytes >> 20));
+    return 1;
+}
+
+int vka_cap_btn_touch(int action, int id, float nx, float ny) {
+    if (!vka_cap_btn_enabled()) return 0;
+    if (action == 3 /* AM_CANCEL */) {
+        g_btn_ptr = -1;
+        return 0;
+    }
+    if (action == 0 /* AM_DOWN */ || action == 5 /* AM_POINTER_DOWN */) {
+        if (cap_btn_hit(nx, ny)) {
+            g_btn_ptr = id;
+            return 1;
+        }
+        return 0;
+    }
+    if (action == 2 /* AM_MOVE */) {
+        return g_btn_ptr >= 0 && id == g_btn_ptr;
+    }
+    if (action == 1 /* AM_UP */ || action == 6 /* AM_POINTER_UP */) {
+        if (g_btn_ptr >= 0 && id == g_btn_ptr) {
+            g_btn_ptr = -1;
+            if (cap_btn_hit(nx, ny)) vka_cap_btn_trigger();
+            return 1;
+        }
+        // Single-finger tap fallback when TouchControls.java grabbed ACTION_DOWN for [touchcam] (DM_TOUCH_CAM_ZONE=free):
+        // TouchControls only forwards ACTION_UP without ACTION_DOWN, and only calls touchCamDelta if the finger moved >0.15 mm.
+        // Ignore lifts that immediately follow a camera drag sample (<150 ms ago).
+        if (action == 1 /* AM_UP */ && cap_btn_hit(nx, ny)) {
+            uint64_t last_cam = atomic_load_explicit(&g_btn_last_cam_ns, memory_order_relaxed);
+            uint64_t tnow = now_ns();
+            if (!last_cam || tnow - last_cam > 150000000ull) {
+                vka_cap_btn_trigger();
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
 
 // Hook: nvnQueueSubmitCommands, under the submit lock, before the submission is replayed
 void nvn_cap_submit(int n, const uint64_t *h) {
-    if (!nvn_cap_enabled() || !g_cap_frame || g_cap_presents + 1 != (uint64_t)g_cap_frame) return;
+    if (!nvn_cap_enabled() || !g_cap_frame || atomic_load_explicit(&g_cap_presents, memory_order_acquire) + 1 != (uint64_t)g_cap_frame) return;
     uint64_t t0 = now_ns();
     mtl_finish();
     g_cap_cur_submit = ++g_cap_submit;
     if (!g_cap_active) {
         mkdir_p(g_cap_path);
-        if (!cap_open(&g_cap_w, g_cap_path)) { CRED("cannot write %s (errno %d): capture off", g_cap_path, errno); g_cap_done = 1; return; }
+        if (!cap_open(&g_cap_w, g_cap_path)) {
+            int err = errno;
+            CRED("cannot write %s (errno %d): capture off", g_cap_path, err);
+            g_cap_done = 1;
+            if (atomic_load_explicit(&g_btn_active, memory_order_relaxed)) {
+                char why[48]; snprintf(why, sizeof why, "open_errno_%d", err);
+                cap_btn_finish_err(g_cap_path, 0, why);
+            }
+            return;
+        }
         setvbuf(g_cap_w.f, NULL, _IOFBF, 8u << 20);
         g_cap_active = 1;
         CLOG("frame %d: capture starts (%.1f s into the run)", g_cap_frame, (t0 - g_t0_ns) / 1e9);
@@ -614,14 +799,31 @@ void vka_capture_trigger(void) {
 
 // Hook: nvnQueuePresentTexture, before the present is queued
 void nvn_cap_present(const tex_t *t, const int crop[4]) {
+    uint64_t cur_pres = atomic_fetch_add_explicit(&g_cap_presents, 1, memory_order_acq_rel) + 1;
+    if (atomic_load_explicit(&g_btn_arm_req, memory_order_acquire) && !g_cap_active && !atomic_load_explicit(&g_btn_active, memory_order_relaxed)) {
+        if (atomic_exchange_explicit(&g_btn_arm_req, 0, memory_order_acq_rel)) {
+            pthread_mutex_lock(&g_cap_btn_mu);
+            cap_reset_session();
+            strlcpy(g_cap_path, g_btn_path, sizeof g_cap_path);
+            g_cap_frame = (int)(cur_pres + 1);
+            g_cap_at_s = 0;
+            g_cap_done = 0;
+            atomic_store_explicit(&g_btn_active, 1, memory_order_release);
+            pthread_mutex_unlock(&g_cap_btn_mu);
+            return;
+        }
+    }
     if (!nvn_cap_enabled()) return;
-    g_cap_presents++;
     if (!g_cap_frame) {   // @seconds: the next frame is the one
-        if ((now_ns() - g_t0_ns) / 1e9 >= g_cap_at_s) { g_cap_frame = (int)g_cap_presents + 1; CLOG("%.1f s: capturing frame %d (the next one)", (now_ns() - g_t0_ns) / 1e9, g_cap_frame); }
+        if ((now_ns() - g_t0_ns) / 1e9 >= g_cap_at_s) { g_cap_frame = (int)cur_pres + 1; CLOG("%.1f s: capturing frame %d (the next one)", (now_ns() - g_t0_ns) / 1e9, g_cap_frame); }
         return;
     }
-    if (!g_cap_active || g_cap_presents != (uint64_t)g_cap_frame) {
-        if (g_cap_presents >= (uint64_t)g_cap_frame && !g_cap_active) { CRED("frame %d presented without a submit: nothing captured", g_cap_frame); g_cap_done = 1; }
+    if (!g_cap_active || cur_pres != (uint64_t)g_cap_frame) {
+        if (cur_pres >= (uint64_t)g_cap_frame && !g_cap_active) {
+            CRED("frame %d presented without a submit: nothing captured", g_cap_frame);
+            g_cap_done = 1;
+            if (atomic_load_explicit(&g_btn_active, memory_order_relaxed)) cap_btn_finish_err(g_cap_path, 0, "no_submit");
+        }
         return;
     }
     uint64_t t0 = now_ns();
@@ -649,6 +851,19 @@ void nvn_cap_present(const tex_t *t, const int crop[4]) {
         "%.1f MB in %.0f ms → %s%s; live digest %s (%ux%u VkFormat %u)",
         g_cap_failed || !ok ? "[RED] " : "", g_cap_frame, g_cap_submit, (unsigned long long)g_cap_segs, g_cap_nreg, g_cap_ntex, (unsigned long long)g_cap_tex_n, g_cap_tex_bytes / 1048576.0,
         (unsigned long long)g_cap_tex_skip, (unsigned long long)g_cap_unmapped, (unsigned long long)g_cap_gone, (unsigned long long)g_cap_nostore, raw / 1048576.0, p.capture_ms, g_cap_path, ok ? "" : " (write failed)", hex, p.width, p.height, p.pixfmt);
+    int was_btn = atomic_load_explicit(&g_btn_active, memory_order_relaxed);
+    if (was_btn) {
+        struct stat st;
+        uint64_t fsz = (stat(g_cap_path, &st) == 0 && st.st_size > 0) ? (uint64_t)st.st_size : 0;
+        if (ok && !g_cap_failed && fsz > 0) {
+            LOG("[capbtn] saved path=%s size=%llu", g_cap_path, (unsigned long long)fsz);
+            atomic_store_explicit(&g_btn_active, 0, memory_order_release);
+            cap_btn_set_flash(CAP_BTN_DONE, 2000);
+        } else {
+            cap_btn_finish_err(g_cap_path, fsz, !ok ? "write_failed" : g_cap_failed ? "incomplete" : "empty_file");
+        }
+        g_cap_frame = 0;
+    }
     g_cap_active = 0; g_cap_done = 1;
 }
 #endif
