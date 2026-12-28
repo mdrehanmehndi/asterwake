@@ -76,13 +76,25 @@ static void derive_init(vka_shader *v, vka_shader *s, const dmsh_vk_entry *e, Vk
 // Both the draw and the predictor build this module. Its entry is allocated with the shader.
 static vka_shader *memu_make_cs(vka_shader *s, int gl, int soa, int trial, int *out_packed) {
     char err[256] = ""; size_t nb = 0, fn = 0, on = 0; int packed = 0;
-    int pack_on = !trial && s->e->stage == DMSH_VK_STAGE_MS && VKA_ENV("DM_VK_MEMU_PACK64", 1) != 0;
+    int pack_on = !trial && s->e->stage == DMSH_VK_STAGE_MS && VKA_ENV("DM_OPT_MESH_PAIR", 1) && VKA_ENV("DM_VK_MEMU_PACK64", 1) != 0;
     uint32_t max_lds = (uint32_t)VKA_ENV("DM_VK_MEMU_PACK64_MAX_LDS", 12288);
     uint32_t hw_half = V.props.limits.maxComputeSharedMemorySize / 2u;
     if (hw_half && max_lds > hw_half) max_lds = hw_half;
     uint32_t *w = vka_shader_memu_words(s, &nb, err, sizeof err);
     uint32_t *fz = w ? vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)gl, &fn) : NULL;   // (folded: Qualcomm's lanes read 0 in a compute module with a specialization constant)
     uint32_t *o = w ? vka_memu_cs_ex(fz ? fz : w, fz ? fn : nb / 4, soa, pack_on, max_lds, &packed, &on, err, sizeof err) : NULL;
+    // Alpine v2.0.840: rewrite half-subgroup shuffles to two broadcasts + select on 64-lane subgroups (DM_OPT_MESH_PAIR=1, DM_VK_HALF_BCAST).
+    if (o && VKA_ENV("DM_OPT_MESH_PAIR", 1) && VKA_ENV("DM_VK_HALF_BCAST", V.driver_id == VK_DRIVER_ID_MESA_TURNIP) &&
+        (V.subgroup_ops & VK_SUBGROUP_FEATURE_BALLOT_BIT) && V.subgroup_min == 64 && V.subgroup_max == 64) {
+        size_t hn = 0; int hs = 0; char he[160] = "";
+        uint32_t *h = vka_spv_half_bcast(o, on, &hn, &hs, he, sizeof he);
+        if (h) {
+            free(o); o = h; on = hn;
+            static _Atomic int nhb;
+            if (atomic_fetch_add(&nhb, 1) < 32)
+                VLOG("%s shader %016llx through compute: %d half-wave shuffles -> broadcasts (DM_OPT_MESH_PAIR=0 disables)", stage_name(s->e->stage), (unsigned long long)s->key, hs);
+        }
+    }
     VkShaderModule mod = o ? make_module(o, on) : VK_NULL_HANDLE;
     free(w); free(fz); free(o);
     if (!mod) { static _Atomic int n; if (!trial && atomic_fetch_add(&n, 1) < 16) VRED("%s shader %016llx: its compute form not made (%s); its draws are skipped", stage_name(s->e->stage), (unsigned long long)s->key, err[0] ? err : "vkCreateShaderModule failed"); return NULL; }

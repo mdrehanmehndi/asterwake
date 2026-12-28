@@ -354,6 +354,13 @@ static void init_task_guard(void) {
 
 static int p64_is_group_op(uint32_t op) { return (op >= 333 && op <= 368) || (op >= 4421 && op <= 4427); }
 static int p64_is_atomic(uint32_t op) { return op >= 227 && op <= 244; }
+// Alpine v2.0.840: 32-bit integer atomics whose identity value leaves memory unchanged in a trailing odd half.
+static int p64_atomic_ident(uint32_t op, uint32_t *ident) {
+    static const uint32_t id_of[9] = {0, 0, 0x7fffffffu, 0xffffffffu, 0x80000000u, 0, 0xffffffffu, 0, 0};   // 234 IAdd .. 242 Xor
+    if (op < 234 || op > 242) return 0;
+    if (ident) *ident = id_of[op - 234];
+    return 1;
+}
 static uint32_t ci_zero(bld_t *B, uint32_t t_i32) {
     const mod_t *m = B->m;
     if (m) for (size_t i = 5; i < m->first_fn;) { uint32_t o = m->w[i] & 0xffff, len = m->w[i] >> 16; if (o == OpConstant && len == 4 && m->w[i + 1] == t_i32 && m->w[i + 3] == 0) return m->w[i + 2]; i += len; }
@@ -364,7 +371,7 @@ static uint32_t ci_zero(bld_t *B, uint32_t t_i32) {
 }
 
 typedef struct {
-    int on, need_raw_sg;
+    int on, need_raw_sg, guard_sb;
     uint32_t sglid_orig, ltmask_orig, t_u32, t_v4u;
     uint32_t *wg_len;    // per id: original array length (>0 for SCWorkgroup / non-direct SCTaskPayload arrays to double)
     uint32_t *wg_elem;   // per id: element type id of wg_len[id]
@@ -423,8 +430,11 @@ static int p64_analyze(const mod_t *m, const vka_memu_layout *L, int direct, uin
             if (p->ltmask_orig && root == p->ltmask_orig) p->lt_ch[x[2]] = 1;
         }
     }
+    int blk_has_sb_store = 0;
     for (size_t i = m->first_fn; i < m->n;) {
         const uint32_t *x = m->w + i; uint32_t op = x[0] & 0xffff, len = x[0] >> 16; i += len;
+        if (op == OpLabel || op == OpFunction || op == OpFunctionEnd) blk_has_sb_store = 0;
+        if (op == OpLoopMerge && blk_has_sb_store) return 0;   // cannot split a loop header block before OpLoopMerge
         if (op == OpImageWrite) return 0;
         if (op == OpPtrAccessChain) return 0;
         if (op == OpCopyMemory || op == OpCopyMemorySized) {
@@ -436,10 +446,10 @@ static int p64_analyze(const mod_t *m, const vka_memu_layout *L, int direct, uin
         }
         if (op == OpStore && len >= 3 && x[1] < b) {
             uint32_t r = p->ac_root[x[1]] ? p->ac_root[x[1]] : x[1];
-            if (p->var_sc[r] == SCStorageBuffer) return 0;
+            if (p->var_sc[r] == SCStorageBuffer) { p->guard_sb = 1; blk_has_sb_store = 1; }
         }
         if (p64_is_atomic(op)) {
-            if (op != OpAtomicIAdd || len < 7 || x[3] >= b) return 0;
+            if (!p64_atomic_ident(op, NULL) || len < 7 || x[3] >= b) return 0;
             uint32_t r = p->ac_root[x[3]] ? p->ac_root[x[3]] : x[3];
             int8_t sc = p->var_sc[r];
             if (sc != SCWorkgroup && sc != SCStorageBuffer && sc != 127) return 0;
@@ -490,7 +500,7 @@ uint32_t *vka_memu_cs_ex(const uint32_t *win, size_t nw, int soa, int pack64, ui
     const char *sink_env = getenv("DM_VK_MEMU_SINK"); uint32_t *sunk = !sink_env || !*sink_env || (int)strtod(sink_env, NULL) ? vka_memu_sink(win, nw, NULL) : NULL; const uint32_t *w = sunk ? sunk : win;   // guest loads moved down to their first use (vka_memu_sink.h; NULL: nothing moved, the module as it came)
     mod_t m; bld_t B; memset(&B, 0, sizeof B); sb_t A = {0}, F = {0}, O = {0};
     p64_t P; memset(&P, 0, sizeof P);
-    chain_t *ch = NULL; uint32_t *oid = NULL, *pindex = NULL;   // oid: per id, 1 + the output it is (an output variable or a chain into one), 0 none
+    chain_t *ch = NULL; uint32_t *oid = NULL, *pindex = NULL, *blk_tail = NULL;   // oid: per id, 1 + the output it is (an output variable or a chain into one), 0 none
     uint8_t *wgch = NULL;   // per id: a chain into the workgroup ID variable (retyped as Private)
     outvar ov[64]; int nov = 0; vka_memu_layout L; uint32_t payload = 0, lidvar = 0, wgvar = 0;
     err[0] = 0;
@@ -650,10 +660,15 @@ uint32_t *vka_memu_cs_ex(const uint32_t *win, size_t nw, int soa, int pack64, ui
     size_t tpos = O.n;
 
     // The functions, with the outputs' stores turned into arena stores
-    uint32_t function = 0;
+    uint32_t function = 0, cur_blk = 0;
+    size_t fn_out_start = O.n;
+    blk_tail = P.on && P.guard_sb ? calloc(m.bound, sizeof *blk_tail) : NULL;
+    if (P.on && P.guard_sb && !blk_tail) FAIL("out of memory");
     for (size_t i = m.first_fn; i < m.n;) {
         uint32_t op = m.w[i] & 0xffff, len = m.w[i] >> 16; const uint32_t *x = m.w + i;
         i += len;
+        if (op == OpLabel && len == 2) cur_blk = x[1];
+        else if (op == OpFunctionEnd) cur_blk = 0;
         if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4) {
             uint32_t base = x[3], res = x[2];
             if (direct && base == payload) continue;
@@ -699,13 +714,26 @@ uint32_t *vka_memu_cs_ex(const uint32_t *win, size_t nw, int soa, int pack64, ui
             INS(&O, OpGroupNonUniformShuffle, x[1], x[2], x[3], x[4], id2);
             continue;
         }
-        if (P.on && op == OpAtomicIAdd && len == 7 && x[3] < m.bound) {
+        if (P.on && p64_is_atomic(op) && len == 7 && x[3] < m.bound) {
+            uint32_t ident = 0;
             uint32_t r = P.ac_root[x[3]] ? P.ac_root[x[3]] : x[3];
+            if (P.var_sc[r] == SCStorageBuffer && p64_atomic_ident(op, &ident)) {
+                fn_t f = {&B, &O};
+                uint32_t iv = (ident == 0 && scalar_kind(&m, x[1]) == 'i') ? ci_zero(&B, x[1]) : cu(&B, ident);
+                if (scalar_kind(&m, x[1]) == 'i' && ident != 0) iv = op1(&f, OpBitcast, x[1], iv);
+                uint32_t vg = sel(&f, x[1], ld(&f, B.t_bool, pv_active), x[6], iv);
+                INS(&O, op, x[1], x[2], x[3], x[4], x[5], vg);
+                continue;
+            }
+        }
+        if (P.on && P.guard_sb && op == OpStore && len >= 3 && x[1] < m.bound && !oid[x[1]]) {
+            uint32_t r = P.ac_root[x[1]] ? P.ac_root[x[1]] : x[1];
             if (P.var_sc[r] == SCStorageBuffer) {
                 fn_t f = {&B, &O};
-                uint32_t z = scalar_kind(&m, x[1]) == 'i' ? ci_zero(&B, x[1]) : c0;
-                uint32_t vg = sel(&f, x[1], ld(&f, B.t_bool, pv_active), x[6], z);
-                INS(&O, OpAtomicIAdd, x[1], x[2], x[3], x[4], x[5], vg);
+                uint32_t mg_sb = fn_if(&f, ld(&f, B.t_bool, pv_active));
+                sb_raw(&O, x, len);
+                fn_endif(&f, mg_sb);
+                if (cur_blk && cur_blk < m.bound) blk_tail[cur_blk] = mg_sb;
                 continue;
             }
         }
@@ -785,6 +813,18 @@ uint32_t *vka_memu_cs_ex(const uint32_t *win, size_t nw, int soa, int pack64, ui
             continue;
         }
         sb_raw(&O, x, len);
+    }
+    if (blk_tail) {   // Update OpPhi predecessor labels when a guarded StorageBuffer OpStore split a predecessor block
+        for (size_t i = fn_out_start; i < O.n && (O.w[i] >> 16); i += O.w[i] >> 16) {
+            if ((O.w[i] & 0xffff) == OpPhi) {
+                uint32_t ol = O.w[i] >> 16;
+                for (uint32_t k = 4; k < ol; k += 2) {
+                    uint32_t pred = O.w[i + k];
+                    if (pred < m.bound && blk_tail[pred]) O.w[i + k] = blk_tail[pred];
+                }
+            }
+        }
+        free(blk_tail); blk_tail = NULL;
     }
     // The record word k of this draw: its pointer
     #define RECW(f, rb, k) chain2((f), p_sb_u32, recs, c0, op2((f), OpIAdd, B.t_u32, (rb), cu(&B, (k))))
@@ -974,7 +1014,7 @@ uint32_t *vka_memu_cs_ex(const uint32_t *win, size_t nw, int soa, int pack64, ui
         return o;
     }
 fail:
-    free(O.w); free(A.w); free(B.T.w); free(F.w); free(ch); free(oid); free(wgch); free(pindex); p64_free(&P); mod_free(&m); free(sunk);
+    free(blk_tail); free(O.w); free(A.w); free(B.T.w); free(F.w); free(ch); free(oid); free(wgch); free(pindex); p64_free(&P); mod_free(&m); free(sunk);
     return NULL;
 }
 
