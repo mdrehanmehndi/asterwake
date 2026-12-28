@@ -2178,6 +2178,9 @@ static void prep_arm(void) {
 // hold is over. The suspend (mtl_drain) pauses the prewarm threads until the game submits again, which this submission cannot do while it waits: so once the app is
 // no longer suspended (dm_guest_suspended, seen at two checks in a row: the suspend pauses the threads before it suspends the guest), they are resumed here
 int dm_guest_suspended(void) __attribute__((weak));
+// The library's compute pass in the hold (hold_compute, before pw_main): its entries and how many are checked, for the status; g_hold_planned: the hold's whole count
+// is known (hold_plan)
+static _Atomic unsigned g_hc_total, g_hc_checked; static _Atomic int g_hold_planned;
 #define VKA_ST_SLOW_S 600   // Alpine v2.0.840: cap single-thread prepare at 10 min; the rest resumes next start
 void vka_pso_prepare_hold(void) {
     static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -2227,9 +2230,6 @@ void vka_pso_prepare_hold(void) {
     }
     pthread_mutex_unlock(&g_prep_mu);
 }
-// The library's compute pass in the hold (hold_compute, before pw_main): its entries and how many are checked, for the status; g_hold_planned: the hold's whole count
-// is known (hold_plan)
-static _Atomic unsigned g_hc_total, g_hc_checked; static _Atomic int g_hold_planned;
 // For the launcher (Native.prepareStatus, PrepareScreen): "<checked> <total> <seconds left or -1> <step> <builds being finished after a Skip, 0 none>" while the hold runs,
 // its whole count is known and it has run DM_VK_PREPARE_SHOW_MS, else "". One count over the hold's steps, the total fixed from its start: the recorded keys, the library's
 // compute entries still to make, the planned predictions. Step: the first not yet taken in that order (0 recorded, 1 compute, 2 predicted, 3 the predictions with a
