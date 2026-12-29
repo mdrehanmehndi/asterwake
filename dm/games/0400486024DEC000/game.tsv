@@ -51,12 +51,9 @@ shader_note	Ocarina of Time shaders
 # 2026-11-11 it was 30: Link's house ran 37-38 fps from cool and 27-32 once hot, the phone 23 C warmer over a run; at 30 every frame is 33.3 ms and it warms 12 C (README.md
 # "Profile"). The maintainer chose the game's own rate as the start; 30 is one tap away in the in-game panel
 fps_limit	30
-# Android: two pixel shaders whose draws later drawing covers (a sky-like layer: 6 draws of the first and 2 of the second cost 34 of 77 ms of GPU time at Link's house on an
-# Adreno 740 with Turnip). The launcher's Game settings offer "Skip hidden layers (experimental)" for them (DM_VK_SKIP_FS), off by default: judged by eye in
-# Kokiri Forest and Link's house only. 5684f5e658eda176 is out since 2026-11-16: in Castle Town it is a lit material nothing covers (stalls, barrels, stone walls, signboards),
-# and its dropped draws left white-green glowing slabs (README.md "Found on this game"; phone A/B on the system driver). 47eb514f6d5e9faf alone changed nothing in the same A/B
-# (castle gate and plaza), so it stays
-skip_layers	47eb514f6d5e9faf
+# Android: pixel shaders whose draws later drawing covers (DM_VK_SKIP_FS, off by default). 5684f5e658eda176 was removed 2026-11-16 (Castle Town glowing slabs),
+# and 47eb514f6d5e9faf (Model.Product.110 var14508) was removed 2026-12-30 after live A/B proved skipping it dropped lit ceiling/wall/banner geometry and caused
+# cyan-white bloom bleed on Link's House vines, Courtyard banner trim, desert cloth, and Haunted Wasteland flag.
 # The frame step (patches.py) in whole vsyncs decided by the host, also with no limit (the launcher's 60): left to the game's own controller, the game kept interval 1 at 25 fps on the
 # phone (0.4 of real time; its controller's frame costs, framework +0x148 / +0x150, said 60 fits). The limit above caps the step (hle_fpslock.c dm_fps_step_fold): 30 fps = 2 vsyncs a frame
 fps_target	60
@@ -111,7 +108,7 @@ res_preset_from	max-performance	performance
 recommend	any	fps_cap=30	hold60=off	upscaler=sgsr1	res_preset=medium	vegetation=on	skip_query_waits=on	option.DM_VK_OCCLUSION=off
 # AYN Thor with Turnip, measured in field combat and town traversal. See README.md "Asterwake on Adreno 740".
 # The Hyrule Field long-route read-ahead and pool-release comparisons are in README.md "Asterwake on Adreno 740".
-recommend	gpu.vendor=0x5143,gpu.device=0x43050a01,driver.id=18	fps_cap=30	hold60=off	skip_layers=off	upscaler=sgsr1	res_preset=medium	vegetation=on	keep_gpu_up=on	pso_async=on	predict_pipelines=on	option.DM_OOT_FPS_UNLOCK=on	option.DM_VK_PREWARM=on	option.DM_VK_PSO_SLOTS=on	option.DM_VK_RC_GPU=on	option.DM_MEM_KEEP_MB=on	option.DM_VK_UNPLACE_ASYNC=on	option.DM_VK_RAWLOAD=on	option.DM_OOT_SHORT_YIELD=on	option.DM_VK_REPLAY_HOT=on	option.DM_VK_PUSH_DELTA=on	option.DM_VK_FIRST_EDGES_AFTER_UPLOAD=on	option.DM_VK_OOT_LIGHT_ATLAS_PREFETCH=on	option.DM_VK_OCCLUSION=off
+recommend	gpu.vendor=0x5143,gpu.device=0x43050a01,driver.id=18	fps_cap=30	hold60=off	upscaler=sgsr1	res_preset=medium	vegetation=on	keep_gpu_up=on	pso_async=on	predict_pipelines=on	option.DM_OOT_FPS_UNLOCK=on	option.DM_VK_PREWARM=on	option.DM_VK_PSO_SLOTS=on	option.DM_VK_RC_GPU=on	option.DM_MEM_KEEP_MB=on	option.DM_VK_UNPLACE_ASYNC=on	option.DM_VK_RAWLOAD=on	option.DM_OOT_SHORT_YIELD=on	option.DM_VK_REPLAY_HOT=on	option.DM_VK_PUSH_DELTA=on	option.DM_VK_FIRST_EDGES_AFTER_UPLOAD=on	option.DM_VK_OOT_LIGHT_ATLAS_PREFETCH=on	option.DM_VK_OCCLUSION=off
 # Keep real counts and batch query waits on the bundled v3 driver. See README.md "Asterwake on Adreno 740".
 recommend	gpu.vendor=0x5143,gpu.device=0x43050a01,driver.id=18,feature.bundled_query_wait_v3=1	skip_query_waits=on	option.DM_VK_OCCLUSION=off
 # SM8650 / Adreno 750 (and other Adreno Turnip) zero-touch defaults: keep real occlusion counts + batch query waits, GPL on by default. See README.md "Asterwake on Adreno 740".

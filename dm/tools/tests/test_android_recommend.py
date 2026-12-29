@@ -127,10 +127,11 @@ class Rows(unittest.TestCase):
         self.assertEqual(recommend.column(game.load(FE)), 'driver.id=8,driver.version&0xffc00000=0x80000000,driver.version&0x3ff000<0x320000|driver=18;any|upscaler=fsr3')
 
     def test_refusals(self):
-        g = game.load('0400486024DEC000')   # Ocarina of Time: presets, options, vegetation, skip_layers, a frame step
+        g = game.load('0400486024DEC000')   # Ocarina of Time: presets, options, vegetation, a frame step
         ok = lambda *w: recommend.check_row(g, list(w))
         self.assertEqual(ok('any', 'res_preset=performance', 'upscaler=sgsr1', 'hold60=on'), 'any|res_preset=performance upscaler=sgsr1 hold60=on')
-        self.assertTrue(ok('feature.meshShader=0', 'vegetation=off', 'skip_layers=on'))
+        self.assertTrue(ok('feature.meshShader=0', 'vegetation=off'))
+        with self.assertRaises(recommend.Error, msg='skip_layers removed'): ok('any', 'skip_layers=on')
         self.assertTrue(ok('gpu.device&0xff000000=0x44000000,vk.api>=1.3', 'fps_cap=30'))
         for bad in (('any',), ('any', 'upscalr=sgsr1'), ('any', 'upscaler=gsr2'), ('any', 'res_preset=ultra'), ('any', 'hold60=yes'), ('any', 'drs=40'),
                     ('driver.name=Turnip', 'upscaler=sgsr1'), ('gpu.name=Adreno', 'upscaler=sgsr1'), ('driver.id==8', 'upscaler=sgsr1'), ('any', 'driver=turnip'),

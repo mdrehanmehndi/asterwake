@@ -290,6 +290,7 @@ class SkipLayers(unittest.TestCase):   # skip_layers (DM_VK_SKIP_FS through the 
         # 5684f5e658eda176 is a lit material in Castle Town that nothing covers: dropped, it left white-green glowing slabs (docs/reference/rendering.md
         # "Hidden layers that are not hidden everywhere")
         self.assertNotIn('5684f5e658eda176', keys)
+        self.assertNotIn('47eb514f6d5e9faf', keys)
         self.assertTrue(all(len(k) == 16 and int(k, 16) >= 0 for k in keys))
 
 

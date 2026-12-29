@@ -51,6 +51,7 @@ final class HotfixLoader {
     private static final long PAGE_16K = 16384L;
 
     private static boolean rollbackChecked;
+    private static boolean gameBoot;
     private static String activeNativeSha;
     private static String activeDriverSha;
 
@@ -312,7 +313,7 @@ final class HotfixLoader {
                             bootLog("Tier 3 staged " + soName + " sha256=" + actual + " (0444)");
                         }
                         activeNativeSha = actual;
-                        writeLock(c);
+                        if (gameBoot) writeLock(c);
                         System.load(activeSo.getAbsolutePath());
                         loadedHotfix = true;
                         bootLog("Tier 3 loaded hotfix " + soName + " sha256=" + actual);
@@ -331,7 +332,7 @@ final class HotfixLoader {
                 String pSha = sha256(prevSo);
                 if (!blocked.contains(pSha) && verifyElf16k(prevSo, ABI_SYMBOL) == null) {
                     activeNativeSha = pSha;
-                    writeLock(c);
+                    if (gameBoot) writeLock(c);
                     System.load(prevSo.getAbsolutePath());
                     loadedHotfix = true;
                     bootLog("Tier 3 loaded previous known-good " + prevSo.getName() + " sha256=" + pSha);
@@ -385,7 +386,7 @@ final class HotfixLoader {
                 bootLog("Tier 2 staged Turnip_hotfix sha256=" + actual + " (0444)");
             }
             activeDriverSha = actual;
-            writeLock(c);
+            if (gameBoot) writeLock(c);
             return dstDir.getAbsolutePath();
         } catch (Exception e) {
             bootLog("Tier 2 error: " + e.getMessage());
@@ -438,8 +439,11 @@ final class HotfixLoader {
         bootLog("Tier 5 added romfs_overlay: " + path);
     }
 
-    /** Ensure lock path env is passed to native layer for Frame-30 clear. */
+    /** Ensure lock path env is passed to native layer for Frame-30 clear, and write boot lock only for actual GameActivity launches. */
     static void addLockEnv(Context c, List<String> env) {
-        if (c != null) env.add("DM_HOTFIX_LOCK=" + lockFile(c).getAbsolutePath());
+        if (c == null) return;
+        gameBoot = true;
+        writeLock(c);
+        env.add("DM_HOTFIX_LOCK=" + lockFile(c).getAbsolutePath());
     }
 }
