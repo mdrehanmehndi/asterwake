@@ -685,10 +685,23 @@ static void gmem_replay_vs(const vka_shlib *L, const dmsh_vk_entry *e, uint32_t 
         if (atomic_fetch_add(&err_n, 1) < 8) VRED("vertex shader %016llx: raw global memory replay failed (%s)", (unsigned long long)e->key, e2);
     }
 }
-static void fs_nan_zero(uint64_t key, uint32_t **w, size_t *nb) {
-    size_t on = 0; int sites = 0; char e[256] = ""; uint32_t *o = vka_spv_fout_finite(*w, *nb / 4, &on, &sites, e, sizeof e);
-    if (!o) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VRED("pixel shader %016llx: its NaN / infinite colour outputs are not written as 0 (profile fs_nan_zero): %s", (unsigned long long)key, e[0] ? e : "no store into a float colour output"); return; }
-    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 8) VLOG("pixel shader %016llx: NaN / infinite colour outputs written as 0 at %d stores (profile fs_nan_zero / DM_VK_FS_NAN_ZERO)", (unsigned long long)key, sites);
+static void fs_nan_zero(uint64_t key, uint32_t **w, size_t *nb, int explicit_wl, int clamp_hdr) {
+    size_t on = 0; int sites = 0; char e[256] = "";
+    uint32_t *o = vka_spv_fout_finite_ex(*w, *nb / 4, clamp_hdr, &on, &sites, e, sizeof e);
+    if (!o) {
+        if (explicit_wl) {
+            static _Atomic int n;
+            if (atomic_fetch_add(&n, 1) < 8)
+                VRED("pixel shader %016llx: its NaN / infinite colour outputs are not written as 0 (profile fs_nan_zero): %s",
+                     (unsigned long long)key, e[0] ? e : "no store into a float colour output");
+        }
+        return;
+    }
+    static _Atomic int n;
+    if (atomic_fetch_add(&n, 1) < 8)
+        VLOG("pixel shader %016llx: NaN / infinite%s colour outputs clamped at %d stores (%s)",
+             (unsigned long long)key, clamp_hdr ? " / >65504 HDR" : "", sites,
+             explicit_wl ? "profile fs_nan_zero / DM_VK_FS_NAN_ZERO" : "DM_VK_FS_NAN_ZERO_ALL=1");
     free(*w); *w = o; *nb = on * 4;
 }
 // A library module's words. With the mesh draws drawn through compute (V.memu, vka_memu.c), a pixel shader of per-primitive inputs is only ever drawn behind the generated
@@ -752,7 +765,11 @@ static uint32_t *lib_words(const vka_shlib *L, const dmsh_vk_entry *e, const dms
             return NULL;
         }
     }
-    if (w && e && e->stage == DMSH_VK_STAGE_FS && fs_nan_zero_key(e->key)) fs_nan_zero(e->key, &w, nb);
+    if (w && e && e->stage == DMSH_VK_STAGE_FS) {
+        int wl = fs_nan_zero_key(e->key);
+        int all = VKA_ENV("DM_VK_FS_NAN_ZERO_ALL", 1) != 0;
+        if (wl || all) fs_nan_zero(e->key, &w, nb, wl, all);
+    }
     if (w && V.memu && e && e->stage == DMSH_VK_STAGE_FS && (e->flags & DMSH_VK_F_MESH_PRIM)) {
         size_t on = 0; char e2[160]; uint32_t *o = vka_memu_fs_flat(w, *nb / 4, &on, e2, sizeof e2);
         if (o) { free(w); w = o; *nb = on * 4; }

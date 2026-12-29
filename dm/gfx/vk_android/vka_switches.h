@@ -18,6 +18,7 @@
 #define VKS_AT_USE NAN
 #define VKS_TABLE(X) \
     X(DM_BUILD_COMMIT,           VKS_AT_USE, env, host, "", 0, "The commit the build was made from, which the host logs at start-up; the Android launcher sets it from the...") \
+    X(DM_CAP_OVERLAY_BTN,        0, restart, present, "", 0, "1: show env-gated on-demand CAP overlay button for .cap capture") \
     X(DM_CODEC_PICTURE_TRACE,    0, live, host, "", 1, "=<width>: traces codec reads of pictures of that width (and half-width chroma)") \
     X(DM_CTL,                    VKS_AT_USE, restart, host, "", 0, "=<file>: the host polls the file every 100 ms and runs each appended line: button presses, shot, passdump,...") \
     X(DM_FG_ENGINE,               VKS_AT_USE, restart, present, "", 0, "Launcher-selected frame generation engine (fsr4 for compatible motion inputs, unavailable for a refused request, otherwise LSFG)") \
@@ -25,6 +26,11 @@
     X(DM_FSR4_DIR,                VKS_AT_USE, restart, present, "", 0, "Android private directory holding the shader and model files, DSP libraries and versioned graph caches") \
     X(DM_LOG,                    VKS_AT_USE, live, host, "", 0, "=<group>[,...] | all | none: the log groups whose always-on lines print (dm/host/dm.h Log groups; default none on Android); live: ctl logs <group> on|off") \
     X(DM_LONGFRAME_THREADS,      VKS_AT_USE, restart, perf, "", 0, "=<ms>: a sampler thread reads every thread's run time that often, and a [longframe] line of a frame of 100 ms...") \
+    X(DM_OPT_GRASS_MEM,          1, live, mem, "", 0, "0: disable Alpine shared mesh arena shrink-back (DM_VK_MESH_ARENA_COMPACT)") \
+    X(DM_OPT_MESH_PAIR,          1, live, shader, "", 0, "0: disable Alpine mesh wave64 identity-atomic pairing and half-wave broadcast rewrite") \
+    X(DM_OPT_PREPARE_GUARD,      1, live, pso, "", 0, "0: disable Alpine 180s prepare stall guard and 600s single-thread cap") \
+    X(DM_OPT_SHADER_GC_30S,      1, live, shader, "", 0, "0: disable Swap2-Native mallopt purge after >=64 dropped shader modules") \
+    X(DM_OPT_SWAP_EVICT,         1, live, tex, "", 0, "0: disable Swap2-Native major-fault PSI fallback and Alpine fast low-RAM eviction budgets") \
     X(DM_LSFG,                   VKS_AT_USE, live, present, "", 0, "1 / 0: Lossless Scaling frame generation on or off; the launcher sets it from its Frame generation setting,...") \
     X(DM_LSFG_AUTOFLOW,          25, live, present, "", 0, "=<pct>: frame generation lowers its flow resolution a step of 25 points (not under 25 %) when its measured...") \
     X(DM_LSFG_CAP_HOLD,          3000, live, present, "", 0, "=<ms>: how long a new verdict of frame generation's refresh cap (generated frames that fit in the game's...") \
@@ -150,6 +156,8 @@
     X(DM_VK_FOUT_COMPS,          1, live, shader, "", 0, "0: pixel shaders' colour outputs write every component of their targets, as before, instead of only the...") \
     X(DM_VK_FOUT_RETYPE,         1, live, draw, "", 0, "=0: a pixel shader's float output into a UINT / SINT attachment is not retyped (vka_spv_fout_retype); that...") \
     X(DM_VK_FS_FP16,             0, restart, shader, "", 0, "0: off; 1: RelaxedPrecision FP16 on safe FS ALU (skips fs_nan_zero); 2: mode 1 + volume_fog CS (isolated pipeline cache)") \
+    X(DM_VK_FS_NAN_ZERO,         VKS_AT_USE, restart, nan, "", 0, "0: disable profile fs_nan_zero keys; or comma-separated hex shader keys to add") \
+    X(DM_VK_FS_NAN_ZERO_ALL,     1, restart, nan, "", 0, "1: clamp NaN/Inf to 0 and FP32 finite HDR spikes to [-65504, +65504] on all float FS color outputs; 0: profile whitelist only") \
     X(DM_VK_FRAME_RATE,          1, live, present, "", 0, "0: the window is not given the game's frame rate (ANativeWindow_setFrameRate, held by DM_VK_FRAME_RATE_HOLD);...") \
     X(DM_VK_FRAME_RATE_HOLD,     5000, live, present, "", 0, "=<ms>: the window's frame rate is the highest the game used in that time: up at once, down only after the...") \
     X(DM_VK_FSR,                 0, live, present, "", 0, "1: the picture is scaled up to the window with AMD FidelityFX Super Resolution 1 (EASU, then RCAS sharpening;...") \
@@ -227,10 +235,13 @@
     X(DM_VK_IMG_MOVE_MB,        32, live, tex, "", 0, "=<MiB>: the block drain also empties blocks over half free by moving their images in use or GPU-written, with their content, up to that much a pass, when nothing earlier is on the GPU; 0: evictions only") \
     X(DM_VK_IMG_DEFICIT,         -1, live, tex, "", 0, "1: under the reserve, half of what MemAvailable lacks comes off the texture cache's limit at each update (never under the working set); 0 off; default -1: on while file-backed pools are counted out") \
     X(DM_VK_IMG_DIAG,            0.0, live, tex, "", 0, "=<s>: the image cache pressure line every s seconds: the cache's limit, its images and working set,...") \
+    X(DM_VK_IMG_EMERG_MB,        512, live, tex, "", 0, "=<MiB>: MemAvailable threshold for Alpine emergency eviction budgets (10 ms / 250 ms)") \
+    X(DM_VK_IMG_FAULTS,          1, live, tex, "", 0, "0: disable Swap2-Native RUSAGE_SELF major-fault PSI fallback when /proc/pressure/memory is denied") \
     X(DM_VK_IMG_FB_AVAIL,        1, live, tex, "", 0, "0: the file-backed pools' bytes count as free memory in the texture cache's RAM rule, as before (default 1: counted out of MemAvailable once at least the reserve)") \
     X(DM_VK_IMG_IDLE_PACK,       1, live, tex, "", 0, "0: disable moving one sparse image block into existing space between loads with RAM saver Strong") \
     X(DM_VK_IMG_LOAD_DRAIN,      1, live, tex, "", 0, "0: disable compacting into existing image blocks and returning empty blocks during area loads with RAM saver") \
     X(DM_VK_IMG_LOAD_DROP,       1, live, tex, "", 0, "0: with RAM saver, a loading screen does not drop the last area's images early") \
+    X(DM_VK_IMG_LOW_MS,          0, live, tex, "", 0, "=<ms>: Alpine faster prune budget while MemAvailable < 2 GiB (requires DM_VK_PRUNE_MS > 0)") \
     X(DM_VK_IMG_LOAD_GPU,        0, live, tex, "", 0, "GPU-written targets at a loading screen: 1 keeps history, 0 keeps all, 2 allows history (the pressure gate is independent)") \
     X(DM_VK_IMG_LOAD_STAGE,      1, live, tex, "", 0, "Strong uses 16 MiB batches with 32 MiB in flight and releases small image spares during area loads and for 3 s after") \
     X(DM_VK_IMG_GPU_AVAIL_MB,    0, live, tex, "", 0, "=<MiB>: GPU-written images unused for 120 frames may be evicted while MemAvailable is under this many MiB") \
@@ -295,6 +306,8 @@
     X(DM_VK_MESH_EMU_COND,       1, live, shader, "", 0, "0: stops the mesh draws' look-ahead at every render condition, as before 2026-11-19, and at every...") \
     X(DM_VK_MESH_EMU_HOLLOW,     0, live, shader, "", 0, "1: the mesh draws through compute keep their batches (setup and distribution passes, barriers, pass splits)...") \
     X(DM_VK_MESH_EMU_MB,         256, live, shader, "", 0, "=<MiB>: the most arena one batch of mesh draws through compute may take (one submission's with...") \
+    X(DM_VK_MESH_ARENA_COMPACT,  1, live, mem, "", 0, "0: disable shrinking oversized shared mesh compute arena back down") \
+    X(DM_VK_MESH_ARENA_SHRINK_MS, 10000, live, mem, "", 0, "=<ms>: duration peak mesh arena demand must stay <= half size before shrinking") \
     X(DM_VK_MESH_EMU_PREDICT,    1, live, shader, "", 0, "0: the old arena sizing for an A/B: each arena starts at DM_VK_MESH_EMU_START_MB and doubles only after a...") \
     X(DM_VK_MESH_EMU_RESET,      1, restart, shader, "", 0, "0: mesh draws through compute hand out their arena across the whole submission, as before 2026-11-23; with 1...") \
     X(DM_VK_MESH_EMU_SEARCH,     0, live, shader, "", 0, "0: each mesh workgroup through compute finds its task in all 17 steps of the binary search, as before...") \
@@ -384,6 +397,7 @@
     X(DM_VK_PREPARE_CLOCK,       1, live, pso, "", 0, "0: lets the guest clock run while the boot hold (DM_VK_PREPARE) keeps the game waiting, as before (default:...") \
     X(DM_VK_PREPARE_MAX_S,       0, restart, pso, "", 0, "=<s>: the longest the boot hold (DM_VK_PREPARE) keeps the game waiting; then the prewarm threads go on beside...") \
     X(DM_VK_PREPARE_SHOW_MS,     1000, live, pso, "", 0, "=<ms>: how long the boot hold must run before the host reports it to the launcher...") \
+    X(DM_VK_PREPARE_STALL_S,     180, live, pso, "", 0, "=<s>: Alpine stuck-shader prepare bailout timeout (0 disables)") \
     X(DM_VK_PREPARE_SLOTS,       VKS_AT_USE, live, pso, "", 0, "=<n>: background compiles at once during the boot hold (DM_VK_PREPARE), when more than DM_VK_PSO_SLOTS's own;...") \
     X(DM_VK_PRESENT_GATE_WAIT,   VKS_AT_USE, live, present, "", 0, "=<ms> (30 on Turnip, 150 there with DM_VK_RC_GPU=1, else 0): the longest a present waits until no gate is pending, so its copy is not held back in the driver's...") \
     X(DM_VK_PRESENT_NEAREST,     0, live, present, "", 0, "1: the picture is scaled to the window with nearest neighbor instead of smooth filtering; the launcher's...") \
@@ -397,6 +411,7 @@
     X(DM_VK_PRETRANSFORM,        1, live, present, "", 0, "0: no pre-rotation: the compositor rotates the picture instead of it being drawn in the panel's own...") \
     X(DM_VK_PREWARM,             V.qcom_old ? 0 : 4, restart, pso, "", 0, "=<n>: threads that make the prewarm list's pipelines (vk_pipelines-<driver>.keys, the keys of earlier runs on...") \
     X(DM_VK_PREWARM_FILE,        VKS_AT_USE, restart, pso, "", 0, "=<file>: the prewarm list's path; default <DM_VK_PCACHE file>.keys, else $DM_TEMP/vk_pipelines-<driver>.keys...") \
+    X(DM_VK_PREWARM_PURGE,       1, live, shader, "", 0, "0: disable Swap2-Native mallopt purge after bulk shader module drops") \
     X(DM_VK_PREWARM_HEAVY_MS,    1000, restart, pso, "", 0, "=<ms>: a prewarm thread holds its next compile while any pipeline build in the process has run this long, or...") \
     X(DM_VK_PREWARM_KEEP,        16384, live, pso, "", 0, "=<n>: the prewarm list keeps at most the newest n records when written; the oldest loaded keys (ones no...") \
     X(DM_VK_PREWARM_MAX,         8192, restart, pso, "", 0, "=<n>: the prewarm threads make at most n pipelines of the list") \

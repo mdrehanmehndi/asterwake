@@ -1825,75 +1825,117 @@ fail:
 #undef RE
 #undef RLI
 
-// vka_spv_fout_finite: a pixel shader's float colour outputs written as 0 where the value is NaN or infinite. Each store into an Output variable with a Location that is a
-// float or a float vector (the whole variable, or one component through a one-index access chain) stores OpSelect(OpIsNan | OpIsInf, 0, value) instead, component-wise for
-// a vector. For a shader named by the profile's fs_nan_zero: Ocarina of Time's ground mist (5ad65c0eefd09c7f) divides by a sum that is 0 where the mist's density is 0 and
-// writes a NaN colour with alpha 0, which Adreno keeps in the scene colour and the later passes spread into a white cloud (docs/reference/shaders.md "A pixel shader that
-// writes NaN with alpha 0 left a white cloud"). A malloc'd copy (*out_nw words, *sites the stores rewritten); NULL with err empty when the module has no such store,
-// NULL with the reason in err when an output is used in a way this does not rewrite (an access chain of more than one index, a pointer handed on)
-enum { OpIsNan = 156, OpIsInf = 157, OpLogicalOr = 166 };
-uint32_t *vka_spv_fout_finite(const uint32_t *w, size_t nw, size_t *out_nw, int *sites, char *err, size_t errn) {
-#define FAIL(...) do { snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
-    uint32_t *cls = NULL, *loc = NULL, *ty = NULL, *ptee = NULL; vec_t o = {0};   // cls[id]: the components (1..4) a store through this pointer writes; ty[type id]: a float type's components
+// vka_spv_fout_finite_ex: a pixel shader's float colour outputs (16-bit or 32-bit float scalar/vector) written as 0 where the value is NaN or infinite.
+// When clamp_hdr != 0, finite FP32 colour outputs are additionally clamped to [-65504.0, +65504.0] to prevent overflow to +/-Inf on FP16 render targets.
+// Each store into an Output variable with a Location (never built-ins such as FragDepth, never integer outputs) is rewritten (whole variable or 1-index component chain).
+enum { OpIsNan = 156, OpIsInf = 157, OpLogicalOr = 166, OpFOrdLessThan = 184, OpFOrdGreaterThan = 186 };
+uint32_t *vka_spv_fout_finite_ex(const uint32_t *w, size_t nw, int clamp_hdr, size_t *out_nw, int *sites, char *err, size_t errn) {
+#define FAIL(...) do { if (err && errn) snprintf(err, errn, __VA_ARGS__); goto fail; } while (0)
+    uint32_t *cls = NULL, *loc = NULL, *ty = NULL, *ty_b = NULL, *ptee = NULL; vec_t o = {0};
+    // cls[id]: bits 0..2 = components (1..4), bit 3 = 1 for FP16 (0 for FP32), bit 4 = whole Output variable
     if (err && errn) err[0] = 0;
     if (sites) *sites = 0;
-    if (nw < 5 || w[0] != 0x07230203) { snprintf(err, errn, "not SPIR-V"); return NULL; }
+    if (nw < 5 || w[0] != 0x07230203) { if (err && errn) snprintf(err, errn, "not SPIR-V"); return NULL; }
     uint32_t bound = w[3];
-    if (!(cls = calloc(bound, 4)) || !(loc = calloc(bound, 4)) || !(ty = calloc(bound, 4)) || !(ptee = calloc(bound, 4))) FAIL("out of memory");
+    if (!(cls = calloc(bound, 4)) || !(loc = calloc(bound, 4)) || !(ty = calloc(bound, 4)) || !(ty_b = calloc(bound, 4)) || !(ptee = calloc(bound, 4))) FAIL("out of memory");
     for (uint32_t i = 0; i < bound; i++) loc[i] = ~0u;
-    uint32_t t_f32 = 0, t_bool = 0, t_fvec[5] = {0}, t_bvec[5] = {0};
+    uint32_t t_f[2] = {0, 0}, t_fvec[2][5] = {{0}, {0}};   // [0]=FP32, [1]=FP16
+    uint32_t t_bool = 0, t_bvec[5] = {0};
     size_t first_fn = nw;
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if (!len || i + len > nw) FAIL("bad instruction at word %zu", i);
         if (op == OpDecorate && len >= 4 && w[i + 2] == DecLocation && w[i + 1] < bound) loc[w[i + 1]] = w[i + 3];
-        else if (op == OpTypeFloat && len >= 3 && w[i + 2] == 32 && w[i + 1] < bound) { t_f32 = w[i + 1]; ty[t_f32] = 1; t_fvec[1] = t_f32; }
-        else if (op == OpTypeBool && len >= 2) t_bool = w[i + 1];
+        else if (op == OpTypeFloat && len >= 3 && (w[i + 2] == 32 || w[i + 2] == 16) && w[i + 1] < bound) {
+            int h = w[i + 2] == 16;
+            if (!t_f[h]) { t_f[h] = w[i + 1]; t_fvec[h][1] = w[i + 1]; }
+            ty[w[i + 1]] = 1; ty_b[w[i + 1]] = (uint32_t)h;
+        }
+        else if (op == OpTypeBool && len >= 2 && w[i + 1] < bound) t_bool = w[i + 1];
         else if (op == OpTypeVector && len >= 4 && w[i + 3] >= 2 && w[i + 3] <= 4 && w[i + 1] < bound) {
-            if (w[i + 2] == t_f32 && t_f32) { ty[w[i + 1]] = w[i + 3]; t_fvec[w[i + 3]] = w[i + 1]; }
-            if (w[i + 2] == t_bool && t_bool) t_bvec[w[i + 3]] = w[i + 1];
+            if (w[i + 2] < bound && t_f[0] && w[i + 2] == t_f[0]) { ty[w[i + 1]] = w[i + 3]; ty_b[w[i + 1]] = 0; t_fvec[0][w[i + 3]] = w[i + 1]; }
+            if (w[i + 2] < bound && t_f[1] && w[i + 2] == t_f[1]) { ty[w[i + 1]] = w[i + 3]; ty_b[w[i + 1]] = 1; t_fvec[1][w[i + 3]] = w[i + 1]; }
+            if (t_bool && w[i + 2] == t_bool) t_bvec[w[i + 3]] = w[i + 1];
         }
         else if (op == OpTypePointer && len >= 4 && w[i + 2] == SCOutput && w[i + 1] < bound) ptee[w[i + 1]] = w[i + 3];
         else if (op == OpVariable && len >= 4 && w[i + 3] == SCOutput && w[i + 1] < bound && w[i + 2] < bound && first_fn == nw) {
             uint32_t pt = ptee[w[i + 1]], n = pt < bound ? ty[pt] : 0;
-            if (n && loc[w[i + 2]] != ~0u) cls[w[i + 2]] = n | 16;   // (a built-in output such as FragDepth has no Location: left as it is)
+            if (n && loc[w[i + 2]] != ~0u) cls[w[i + 2]] = n | (ty_b[pt] << 3) | 16;   // (built-in outputs such as FragDepth have no Location)
         }
         else if (op == OpFunction && first_fn == nw) first_fn = i;
         i += len;
     }
     // The stores to rewrite, and the uses this does not follow
-    uint32_t need = 0; int nsites = 0;   // need: bit n = a store of n components
+    uint32_t need[2] = {0, 0}; int nsites = 0;
     for (size_t i = first_fn; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
         if ((op == OpAccessChain || op == OpInBoundsAccessChain) && len >= 4 && w[i + 3] < bound && cls[w[i + 3]]) {
             if (len != 5 || !(cls[w[i + 3]] & 16) || (cls[w[i + 3]] & 7) < 2 || w[i + 2] >= bound) FAIL("an access chain of %u indexes into a colour output", len - 4);
-            cls[w[i + 2]] = 1;   // one component: a pointer to the float
+            cls[w[i + 2]] = 1 | (cls[w[i + 3]] & 8);   // one component: scalar float of matching width (FP16/FP32)
         }
-        else if (op == OpStore && len >= 3 && w[i + 1] < bound && cls[w[i + 1]]) { need |= 1u << (cls[w[i + 1]] & 7); nsites++; }
+        else if (op == OpStore && len >= 3 && w[i + 1] < bound && cls[w[i + 1]]) {
+            uint32_t c = cls[w[i + 1]], h = (c >> 3) & 1, n = c & 7;
+            need[h] |= 1u << n; nsites++;
+        }
         else if (op == OpFunctionCall || op == OpImageTexelPointer || op == OpCopyMemory || op == OpCopyMemorySized || op == OpPtrAccessChain || op == OpInBoundsPtrAccessChain ||
                  op == OpCopyObject || op == OpSelect || op == OpPhi || op == OpReturnValue || (op >= 227 && op <= 242))
             for (uint32_t k = 1; k < len; k++) if (w[i + k] < bound && cls[w[i + k]]) FAIL("opcode %u hands on a colour output's pointer (id %u)", op, w[i + k]);
         i += len;
     }
-    if (!nsites) { free(cls); free(loc); free(ty); free(ptee); return NULL; }   // (err empty: nothing to do)
-    // New ids: the bool types the module lacks, and a null constant per float type stored
-    uint32_t nb = bound, mk_bool = 0, mk_bvec[5] = {0}, zero[5] = {0};
+    if (!nsites) { free(cls); free(loc); free(ty); free(ty_b); free(ptee); return NULL; }
+    // New ids: bool types, null constants per (width, n), and FP32 HDR clamp constants (+/-65504.0) when clamp_hdr != 0
+    uint32_t nb = bound, mk_bool = 0, mk_bvec[5] = {0}, zero[2][5] = {{0}, {0}};
+    uint32_t s_lo = 0, s_hi = 0, vlo[5] = {0}, vhi[5] = {0};
+    uint32_t need_any = need[0] | need[1];
     if (!t_bool) t_bool = mk_bool = nb++;
-    for (int n = 2; n <= 4; n++) if ((need >> n & 1) && !t_bvec[n]) t_bvec[n] = mk_bvec[n] = nb++;
+    for (int n = 2; n <= 4; n++) if ((need_any >> n & 1) && !t_bvec[n]) t_bvec[n] = mk_bvec[n] = nb++;
     t_bvec[1] = t_bool;
-    for (int n = 1; n <= 4; n++) if (need >> n & 1) { if (!t_fvec[n]) FAIL("no float type of %d components", n); zero[n] = nb++; }
+    for (int h = 0; h < 2; h++) for (int n = 1; n <= 4; n++) if (need[h] >> n & 1) {
+        if (!t_fvec[h][n]) FAIL("no %s float type of %d components", h ? "16-bit" : "32-bit", n);
+        zero[h][n] = nb++;
+    }
+    if (clamp_hdr && need[0]) {
+        s_lo = nb++; s_hi = nb++;
+        vlo[1] = s_lo; vhi[1] = s_hi;
+        for (int n = 2; n <= 4; n++) if (need[0] >> n & 1) { vlo[n] = nb++; vhi[n] = nb++; }
+    }
     if (!put_n(&o, w, 5)) FAIL("out of memory");
     for (size_t i = 5; i < nw;) {
         uint32_t op = w[i] & 0xffff, len = w[i] >> 16; const uint32_t *in = w + i;
-        if (i == first_fn) {   // the new types and constants go right before the first function
+        if (i == first_fn) {
             if (mk_bool) { uint32_t x[2] = {2u << 16 | OpTypeBool, mk_bool}; if (!put_n(&o, x, 2)) FAIL("out of memory"); }
             for (int n = 2; n <= 4; n++) if (mk_bvec[n]) { uint32_t x[4] = {4u << 16 | OpTypeVector, mk_bvec[n], t_bool, (uint32_t)n}; if (!put_n(&o, x, 4)) FAIL("out of memory"); }
-            for (int n = 1; n <= 4; n++) if (zero[n]) { uint32_t x[3] = {3u << 16 | OpConstantNull, t_fvec[n], zero[n]}; if (!put_n(&o, x, 3)) FAIL("out of memory"); }
+            for (int h = 0; h < 2; h++) for (int n = 1; n <= 4; n++) if (zero[h][n]) {
+                uint32_t x[3] = {3u << 16 | OpConstantNull, t_fvec[h][n], zero[h][n]};
+                if (!put_n(&o, x, 3)) FAIL("out of memory");
+            }
+            if (s_lo) {
+                // IEEE 754 float32: -65504.0f = 0xc77fe000u, +65504.0f = 0x477fe000u
+                uint32_t c_lo[4] = {4u << 16 | OpConstant, t_f[0], s_lo, 0xc77fe000u};
+                uint32_t c_hi[4] = {4u << 16 | OpConstant, t_f[0], s_hi, 0x477fe000u};
+                if (!put_n(&o, c_lo, 4) || !put_n(&o, c_hi, 4)) FAIL("out of memory");
+                for (int n = 2; n <= 4; n++) if (vlo[n]) {
+                    uint32_t xl[7] = {(uint32_t)(3 + n) << 16 | OpConstantComposite, t_fvec[0][n], vlo[n], s_lo, s_lo, s_lo, s_lo};
+                    uint32_t xh[7] = {(uint32_t)(3 + n) << 16 | OpConstantComposite, t_fvec[0][n], vhi[n], s_hi, s_hi, s_hi, s_hi};
+                    if (!put_n(&o, xl, (size_t)(3 + n)) || !put_n(&o, xh, (size_t)(3 + n))) FAIL("out of memory");
+                }
+            }
         }
         if (i >= first_fn && op == OpStore && len >= 3 && w[i + 1] < bound && cls[w[i + 1]]) {
-            uint32_t n = cls[w[i + 1]] & 7, a = nb++, b = nb++, c = nb++, d = nb++;
-            uint32_t x[19] = {4u << 16 | OpIsNan, t_bvec[n], a, w[i + 2], 4u << 16 | OpIsInf, t_bvec[n], b, w[i + 2], 5u << 16 | OpLogicalOr, t_bvec[n], c, a, b,
-                              6u << 16 | OpSelect, t_fvec[n], d, c, zero[n], w[i + 2]};
+            uint32_t c_cls = cls[w[i + 1]], h = (c_cls >> 3) & 1, n = c_cls & 7, orig = w[i + 2];
+            uint32_t val = orig;
+            if (clamp_hdr && !h) {
+                uint32_t ltb = nb++, v1 = nb++, gtb = nb++, v2 = nb++;
+                uint32_t cx[22] = {5u << 16 | OpFOrdLessThan, t_bvec[n], ltb, orig, vlo[n],
+                                   6u << 16 | OpSelect, t_fvec[0][n], v1, ltb, vlo[n], orig,
+                                   5u << 16 | OpFOrdGreaterThan, t_bvec[n], gtb, v1, vhi[n],
+                                   6u << 16 | OpSelect, t_fvec[0][n], v2, gtb, vhi[n], v1};
+                if (!put_n(&o, cx, 22)) FAIL("out of memory");
+                val = v2;
+            }
+            uint32_t a = nb++, b = nb++, c = nb++, d = nb++;
+            uint32_t x[19] = {4u << 16 | OpIsNan, t_bvec[n], a, orig, 4u << 16 | OpIsInf, t_bvec[n], b, orig, 5u << 16 | OpLogicalOr, t_bvec[n], c, a, b,
+                              6u << 16 | OpSelect, t_fvec[h][n], d, c, zero[h][n], val};
             if (!put_n(&o, x, 19) || !put_n(&o, in, len)) FAIL("out of memory");
             o.w[o.n - len + 2] = d;
             i += len; continue;
@@ -1902,13 +1944,16 @@ uint32_t *vka_spv_fout_finite(const uint32_t *w, size_t nw, size_t *out_nw, int 
         i += len;
     }
     o.w[3] = nb;
-    free(cls); free(loc); free(ty); free(ptee);
+    free(cls); free(loc); free(ty); free(ty_b); free(ptee);
     if (sites) *sites = nsites;
     *out_nw = o.n; return o.w;
 fail:
-    free(cls); free(loc); free(ty); free(ptee); free(o.w);
+    free(cls); free(loc); free(ty); free(ty_b); free(ptee); free(o.w);
     return NULL;
 #undef FAIL
+}
+uint32_t *vka_spv_fout_finite(const uint32_t *w, size_t nw, size_t *out_nw, int *sites, char *err, size_t errn) {
+    return vka_spv_fout_finite_ex(w, nw, 0, out_nw, sites, err, errn);
 }
 
 // vka_spv_i64_ptr: physical storage buffer pointers made without 64-bit integers. The translator makes a raw global memory access's pointer from the address's two

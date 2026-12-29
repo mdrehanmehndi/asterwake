@@ -371,6 +371,14 @@ int vka_memu_arena(VkCommandBuffer cb, VkBuffer *buf, VkBuffer *ctl, uint32_t *c
                 else if (now - g_big_shrink_ns >= (uint64_t)shrink_ms * 1000000ull) {
                     uint32_t was = g_big.words;
                     if (big_grow(target)) {
+                        // Clamp per-slot EMA demand, persisted hint, and non-predict grow floor to match the shrunk arena
+                        // so the next submission does not immediately re-grow back to the pre-shrink peak (111 -> 16 -> 111 MiB bounce).
+                        uint64_t dem_cap = ((uint64_t)target * 2u) / 3u;
+                        for (int s = 0; s < VKA_MEMU_SLOTS; s++) {
+                            if (g_dem[s] > dem_cap) g_dem[s] = dem_cap;
+                            if (g_hint[s] > dem_cap) g_hint[s] = dem_cap;
+                        }
+                        if (g_grow > target) g_grow = target;
                         static _Atomic int nsh;
                         if (atomic_fetch_add(&nsh, 1) < 16)
                             VLOG("mesh draws through compute: arena shrunk %.1f -> %.1f MiB (peak %.1f MiB over %d ms; DM_OPT_GRASS_MEM=0 disables)",
