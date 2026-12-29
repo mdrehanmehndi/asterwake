@@ -27,6 +27,7 @@
     X(DM_LOG,                    VKS_AT_USE, live, host, "", 0, "=<group>[,...] | all | none: the log groups whose always-on lines print (dm/host/dm.h Log groups; default none on Android); live: ctl logs <group> on|off") \
     X(DM_LONGFRAME_THREADS,      VKS_AT_USE, restart, perf, "", 0, "=<ms>: a sampler thread reads every thread's run time that often, and a [longframe] line of a frame of 100 ms...") \
     X(DM_OPT_A720_AFFINITY,      1, live, perf, "", 0, "0: disable C-side A720 thermal-clamp affinity for vk-replay/vk-enc and A520 pinning for background workers") \
+    X(DM_OPT_BARRIER_NARROW,     0, live, draw, "", 0, "1: narrow provably safe ALL_COMMANDS barriers in vka_draw.c/vka_tex.c to exact stage+access masks") \
     X(DM_OPT_GRASS_MEM,          1, live, mem, "", 0, "0: disable Alpine shared mesh arena shrink-back (DM_VK_MESH_ARENA_COMPACT)") \
     X(DM_OPT_MESH_PAIR,          1, live, shader, "", 0, "0: disable Alpine mesh wave64 identity-atomic pairing and half-wave broadcast rewrite") \
     X(DM_OPT_PREPARE_GUARD,      1, live, pso, "", 0, "0: disable Alpine 180s prepare stall guard and 600s single-thread cap") \

@@ -509,8 +509,10 @@ VkResult vka_pool_layouts(VkDevice dev, PFN_vkCreateDescriptorSetLayout create, 
 int vka_kgsl_counter(const char *counter, uint64_t *bytes);
 VkResult vka_hold_device(VkDevice *dev);
 void vka_barrier_at(VkCommandBuffer cb, const char *file, int line);   // a full memory barrier (the replay orders every transfer op after the previous one)
+void vka_barrier_narrow_at(VkCommandBuffer cb, VkPipelineStageFlags src_st, VkPipelineStageFlags dst_st, VkAccessFlags src_ac, VkAccessFlags dst_ac, const char *file, int line);
 void vka_xp_ts(VkCommandBuffer cb, int site);   // DM_VK_XP_TS experiment (vka_tex.c)
 #define vka_barrier(cb) vka_barrier_at(cb, __FILE_NAME__, __LINE__)   // the site names the step that ends there in DM_VK_GPUPROF's report (vka_gprof.c)
+#define vka_barrier_narrow(cb, ss, ds, sa, da) vka_barrier_narrow_at(cb, ss, ds, sa, da, __FILE_NAME__, __LINE__)
 // The barrier a dispatch leaves pending (vka_draw.c vka_dispatch, "Dispatch order"): NVN orders one dispatch against the next only through the game's own barriers, so the
 // replay records the barrier after a dispatch only before other GPU work in the same command buffer (vka_disp_settle). Any full barrier recorded into it meanwhile settles it
 extern _Atomic(VkCommandBuffer) vka_disp_pend;
