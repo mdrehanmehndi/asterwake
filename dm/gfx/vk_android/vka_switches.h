@@ -32,6 +32,7 @@
     X(DM_OPT_MESH_PAIR,          1, live, shader, "", 0, "0: disable Alpine mesh wave64 identity-atomic pairing and half-wave broadcast rewrite") \
     X(DM_OPT_PREPARE_GUARD,      1, live, pso, "", 0, "0: disable Alpine 180s prepare stall guard and 600s single-thread cap") \
     X(DM_OPT_SHADER_GC_30S,      1, live, shader, "", 0, "0: disable Swap2-Native mallopt purge after >=64 dropped shader modules") \
+    X(DM_OPT_SUBMIT_COALESCE,    0, live, sync, "", 0, "1: coalesce consecutive NVN command submissions with no intervening fence/sync/readback/present and raise default chunk cap") \
     X(DM_OPT_SWAP_EVICT,         1, live, tex, "", 0, "0: disable Swap2-Native major-fault PSI fallback and Alpine fast low-RAM eviction budgets") \
     X(DM_LSFG,                   VKS_AT_USE, live, present, "", 0, "1 / 0: Lossless Scaling frame generation on or off; the launcher sets it from its Frame generation setting,...") \
     X(DM_LSFG_AUTOFLOW,          25, live, present, "", 0, "=<pct>: frame generation lowers its flow resolution a step of 25 points (not under 25 %) when its measured...") \

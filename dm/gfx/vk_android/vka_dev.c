@@ -670,8 +670,62 @@ void vka_qhold_stats(uint64_t *v) { for (int i = 0; i < 4; i++) v[i] = g_qh_ns[i
 VkResult vka_submit(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal) {
     return submit_x(cb, signal, nwait, wait, wait_vals, stages, bin_signal, VK_NULL_HANDLE);
 }
+// DM_OPT_SUBMIT_COALESCE (default 0): coalesce consecutive pure command-buffer submissions into one vkQueueSubmit (up to SUB_COALESCE_MAX CBs).
+enum { SUB_COALESCE_MAX = 8 };
+static _Thread_local int t_coal_hold;
+static VkCommandBuffer g_coal_cb[SUB_COALESCE_MAX];
+static uint32_t g_coal_n;
+static uint64_t g_coal_sig;
+void vka_coal_hold(int on) { t_coal_hold = on != 0; }
+static VkResult coal_flush_locked(void) {   // V.qmu held
+    if (!g_coal_n) return VK_SUCCESS;
+    VkCommandBuffer cbs[SUB_COALESCE_MAX];
+    uint32_t n = g_coal_n; uint64_t sig = g_coal_sig;
+    memcpy(cbs, g_coal_cb, n * sizeof *cbs);
+    g_coal_n = 0; g_coal_sig = 0;
+    VkSemaphore s = V.tl; uint64_t sv = sig; uint32_t ns = 0;
+    VkFence hf = sig && V.tl_host ? tls_fence() : VK_NULL_HANDLE;
+    if (sig && !hf) ns = 1;
+    VkSemaphore ws[9]; uint64_t wv[9]; VkPipelineStageFlags wst[9]; uint32_t nw = 0;
+    if (!vka_hung()) vks_queue_locked(&nw, ws, wv, wst);
+    VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = nw, .pWaitSemaphoreValues = wv, .signalSemaphoreValueCount = ns, .pSignalSemaphoreValues = &sv};
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = nw, .pWaitSemaphores = ws, .pWaitDstStageMask = wst,
+                       .commandBufferCount = n, .pCommandBuffers = cbs, .signalSemaphoreCount = ns, .pSignalSemaphores = &s};
+    uint64_t t1 = now_ns();
+    VkResult r = VK_ERROR_DEVICE_LOST;
+    if (!vka_hung()) {
+        int trace = atomic_load_explicit(&vka_crash_active, memory_order_relaxed);
+        if (trace) for (uint32_t i = 0; i < n; i++) vka_crash_submit(cbs[i], VK_SUCCESS, 1);
+        r = vk.vkQueueSubmit(V.q, 1, &si, hf);
+        if (trace) for (uint32_t i = 0; i < n; i++) vka_crash_submit(cbs[i], r, 0);
+    }
+    if (hf) tls_queued(V.tl, sig, hf, r);
+    g_qs_call_ns += now_ns() - t1; g_qs_n++;
+    if (!r && sig > V.tl_queued) __atomic_store_n(&V.tl_queued, sig, __ATOMIC_RELEASE);
+    return r;
+}
+void vka_coal_flush(void) {
+    if (!__atomic_load_n(&g_coal_n, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&V.qmu);
+    VkResult r = coal_flush_locked();
+    pthread_mutex_unlock(&V.qmu);
+    if (r == VK_ERROR_DEVICE_LOST) vka_device_lost("a coalesced submission");
+}
 // A submission with a fence of its own (vka_exec.c: a commit no timeline value signals yet, whose command buffer slot is reused once that fence is reached)
 VkResult vka_submit_fence(VkCommandBuffer cb, uint64_t signal, VkFence fence, uint64_t gate) {
+    if (t_coal_hold && cb && signal && !fence && !gate && !vka_hung()) {
+        pthread_mutex_lock(&V.qmu);
+        VkResult r = VK_SUCCESS;
+        if (g_coal_n >= SUB_COALESCE_MAX) r = coal_flush_locked();
+        if (!r) {
+            g_coal_cb[g_coal_n++] = cb;
+            if (signal > g_coal_sig) g_coal_sig = signal;
+            if (g_coal_n >= SUB_COALESCE_MAX) r = coal_flush_locked();
+        }
+        pthread_mutex_unlock(&V.qmu);
+        if (r == VK_ERROR_DEVICE_LOST) vka_device_lost("a coalesced submission");
+        return r;
+    }
     VkSemaphore gs = gate ? vka_gate_sem() : VK_NULL_HANDLE; VkPipelineStageFlags st = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     return submit_x(cb, signal, gs ? 1 : 0, &gs, &gate, &st, VK_NULL_HANDLE, fence);
 }
@@ -687,20 +741,33 @@ static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, co
     for (uint32_t i = 0; i < nwait; i++) { ws[i] = wait[i]; wv[i] = wait_vals[i]; wst[i] = stages[i]; }
     uint64_t t0 = now_ns();
     pthread_mutex_lock(&V.qmu);
+    VkResult pre_r = VK_SUCCESS;
+    VkCommandBuffer cbs[SUB_COALESCE_MAX + 1]; uint32_t ncb = 0;
+    if (g_coal_n) {
+        // Merge coalesced CBs directly into this submit when safe (no wait, no binary signal, fits cap, signal covers g_coal_sig).
+        if (cb && !nwait && !bin_signal && !fence && signal >= g_coal_sig && g_coal_n < SUB_COALESCE_MAX) {
+            memcpy(cbs, g_coal_cb, g_coal_n * sizeof *cbs);
+            ncb = g_coal_n; g_coal_n = 0; g_coal_sig = 0;
+            cbs[ncb++] = cb;
+        } else {
+            pre_r = coal_flush_locked();
+        }
+    }
+    if (!ncb && cb) cbs[ncb++] = cb;
     uint64_t t1 = now_ns();
-    if (!vka_hung()) vks_queue_locked(&nwait, ws, wv, wst);
+    if (!pre_r && !vka_hung()) vks_queue_locked(&nwait, ws, wv, wst);
     VkTimelineSemaphoreSubmitInfo ti = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO, .waitSemaphoreValueCount = nwait, .pWaitSemaphoreValues = wv, .signalSemaphoreValueCount = ns, .pSignalSemaphoreValues = sv};
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .pNext = &ti, .waitSemaphoreCount = nwait, .pWaitSemaphores = ws, .pWaitDstStageMask = wst,
-                       .commandBufferCount = cb ? 1 : 0, .pCommandBuffers = &cb, .signalSemaphoreCount = ns, .pSignalSemaphores = sig};
-    VkResult r = VK_ERROR_DEVICE_LOST;
-    if (!vka_hung()) {
-        int trace = cb && atomic_load_explicit(&vka_crash_active, memory_order_relaxed);
-        if (trace) vka_crash_submit(cb, VK_SUCCESS, 1);
+                       .commandBufferCount = ncb, .pCommandBuffers = cbs, .signalSemaphoreCount = ns, .pSignalSemaphores = sig};
+    VkResult r = pre_r ? pre_r : VK_ERROR_DEVICE_LOST;
+    if (!pre_r && !vka_hung()) {
+        int trace = ncb && atomic_load_explicit(&vka_crash_active, memory_order_relaxed);
+        if (trace) for (uint32_t i = 0; i < ncb; i++) vka_crash_submit(cbs[i], VK_SUCCESS, 1);
         r = vk.vkQueueSubmit(V.q, 1, &si, hf && !fence ? hf : fence);
-        if (trace) vka_crash_submit(cb, r, 0);
+        if (trace) for (uint32_t i = 0; i < ncb; i++) vka_crash_submit(cbs[i], r, 0);
     }
-    if (!r && hf && fence) { VkSubmitInfo e = {VK_STRUCTURE_TYPE_SUBMIT_INFO}; r = vk.vkQueueSubmit(V.q, 1, &e, hf); }   // the caller's fence and then the host signal's (an empty submission after it)
-    if (hf) tls_queued(V.tl, signal, hf, r);
+    if (!pre_r && !r && hf && fence) { VkSubmitInfo e = {VK_STRUCTURE_TYPE_SUBMIT_INFO}; r = vk.vkQueueSubmit(V.q, 1, &e, hf); }   // the caller's fence and then the host signal's (an empty submission after it)
+    if (!pre_r && hf) tls_queued(V.tl, signal, hf, r);
     g_qs_lock_ns += t1 - t0; g_qs_call_ns += now_ns() - t1; g_qs_n++;
     if (!r && signal > V.tl_queued) __atomic_store_n(&V.tl_queued, signal, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&V.qmu);
@@ -713,6 +780,7 @@ static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, co
 // Super Mario Bros. Wonder's program 1 hung when frame generation was switched on and off (the submission behind the gate never ran, the present never came back)
 int vka_queue_idle(void) {
     if (vka_hung()) return 0;
+    vka_coal_flush();
     uint64_t q = vka_fence_queued();
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &V.tl, .pValues = &q};
     int cw = q ? vka_worker_cpu_wait(q, 0) : 0;

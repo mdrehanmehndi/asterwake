@@ -962,6 +962,7 @@ void vka_rp_sub_begin(void) {
     g_copy_fmt = VKA_ENV("DM_VK_COPY_FMT", 1);
     { void vka_pso_pause(int on); vka_pso_pause(0); }   // the game submits: resumed (mtl_drain paused the pipeline threads)
     g_chunk_draws = VKA_ENV("DM_VK_CHUNK", 600);   // live: from the next submission
+    if (VKA_ENV("DM_OPT_SUBMIT_COALESCE", 0) && !getenv("DM_VK_CHUNK") && g_chunk_draws > 0 && g_chunk_draws < 4096) g_chunk_draws = 4096;
     g_nx = 0; g_chunk_d0 = g_stat_draws;
     g_t_begin += now_ns() - tb0;
 }
@@ -1105,6 +1106,7 @@ static inline void chunk_check(void) {
     uint64_t in = g_stat_draws - g_chunk_d0;
     if (g_chunk_draws > 0 && in >= (uint64_t)g_chunk_draws && vka_rp_split_ok(&S.rt, S.has_rt)) { vka_rp_end(); chunk(); return; }
     int cp = VKA_ENV("DM_VK_CHUNK_PASS", 600);
+    if (VKA_ENV("DM_OPT_SUBMIT_COALESCE", 0) && !getenv("DM_VK_CHUNK_PASS") && cp > 0 && cp < 4096) cp = 4096;
     if (cp > 0 && in >= (uint64_t)cp && vka_rp_open_for(&S.rt, S.has_rt)) {
         uint32_t w = 0, h = 0; int dep = vka_rp_depth(&w, &h);
         if ((uint64_t)w * h >= (16ull << 20)) return;   // a 6400x6400 ink map costs ~400 MB to store and load on a tiler: never split it mid-pass for chunking

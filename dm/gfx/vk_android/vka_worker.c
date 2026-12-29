@@ -414,12 +414,24 @@ static void *worker_main(void *arg) {
         for (;;) {
             if (g_qout != g_qin) { j = g_q[g_qout % NJOB]; have = 1; break; }
             int parked = qon && qs_parked(&g_qs);
-            if (!parked) { pthread_cond_wait(&g_cv, &g_mu); continue; }
+            if (!parked) {
+                pthread_mutex_unlock(&g_mu); vka_coal_flush(); pthread_mutex_lock(&g_mu);
+                if (g_qout != g_qin || g_kick) continue;
+                pthread_cond_wait(&g_cv, &g_mu); continue;
+            }
             if (g_kick) break;
+            pthread_mutex_unlock(&g_mu); vka_coal_flush(); pthread_mutex_lock(&g_mu);
+            if (g_qout != g_qin || g_kick) break;
             // Parked with nothing to replay: a word may change through a plain store to mapped pool memory, and the park time runs: looked at every millisecond
             struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 1000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; }
             pthread_cond_timedwait(&g_cv, &g_mu, &dl);
             break;
+        }
+        int coal_next = 0;
+        if (have && j.kind == J_SUB && VKA_ENV("DM_OPT_SUBMIT_COALESCE", 0) && g_qout + 1 < g_qin) {
+            const job_t *nx = &g_q[(g_qout + 1) % NJOB];
+            if (nx->kind == J_SUB && nx->serial == j.serial && nx->w0kind == 0 && nx->nws == 0 && (!qon || !qs_parked(&g_qs)))
+                coal_next = 1;
         }
         g_kick = 0;
         pthread_mutex_unlock(&g_mu);
@@ -427,17 +439,24 @@ static void *worker_main(void *arg) {
         if (qon) qs_step(have);
         if (!have) continue;
         aff_check();
+        if (j.kind != J_SUB) vka_coal_flush();
         if (j.kind == J_SUB && qon) {
             qs_sub *q = calloc(1, sizeof *q);
             q->serial = j.serial; q->fence = j.fence; q->frame = j.frame; q->origin_ll = j.origin_ll; q->h = j.h; q->nh = j.nh; q->ws = j.ws; q->nws = j.nws;
             q->w0kind = j.w0kind; q->w0word = j.w0word; q->w0mode = j.w0mode; q->w0value = j.w0value; q->w0fence = j.w0fence;
             vka_qtrace(QT_SUB, j.serial, j.fence, j.frame, (uint32_t)j.w0kind, j.w0mode, j.w0value, 0, j.w0word);
+            vka_coal_hold(coal_next);
             qs_submit(&g_qs, q); qs_poll(&g_qs); qs_publish();
+            vka_coal_hold(0);
+            if (!coal_next || qs_parked(&g_qs)) vka_coal_flush();
         } else if (j.kind == J_SUB) {
+            vka_coal_hold(coal_next);
             vka_rp_queue_activate(j.serial); vka_rp_set_queue_origin(j.origin_ll);
             vka_gp_sub_frame(j.frame); vka_exec_sub_frame(j.frame); vka_rp_next_fence(j.fence); vka_rp_sub_begin();
             for (int i = 0; i < j.nh; i++) vka_rp_exec(j.h[i], j.fence);
             vka_rp_sub_commit(j.fence);
+            vka_coal_hold(0);
+            if (!coal_next) vka_coal_flush();
             free(j.h); free(j.ws);
         } else if (j.kind == J_WAIT) {
             if (qon) { qs_sub *q = calloc(1, sizeof *q); q->serial = j.serial; q->wait_fence = j.fence; q->frame = j.frame; vka_qtrace(QT_SUB, j.serial, 0, j.frame, 3, 0, 0, 0, NULL); qs_submit(&g_qs, q); qs_publish(); }
