@@ -36,6 +36,124 @@ static VkCommandBuffer g_cb; static unsigned g_slot; static int g_prof, g_dyn_fi
 extern int vka_samp_filter;   // set at device initialization
 static int g_prof_all, g_prof_every;   // DM_VK_PROF: every draw timed; the pace line's sample (DM_VK_PACE_PROF): one draw in g_prof_every
 static int g_vin_skip = 1;             // DM_VK_VIN_SKIP (vin_build_kept)
+// ---------- Zero-cost opt-in top-10 GPU pass profiler (DM_OPT_PASS_PROF, default 0) ----------
+// When enabled, once every 60 frames brackets render passes and compute batches with non-blocking
+// vkCmdWriteTimestamp2 (read 3 frames later, zero injected barriers) and logs the top-10 ms/frame passes
+// keyed by (w, h, fmt, draws, mesh_draws). Strictly zero per-draw/pass cost when DM_OPT_PASS_PROF=0.
+enum { PP_SLOTS = 4, PP_MAX = 256 };
+typedef struct { uint32_t w, h, draws, mesh_draws; int32_t fmt; uint8_t is_comp; } pp_rec;
+typedef struct { VkQueryPool qp; int state; uint64_t frame, fence; int n, open_i; pp_rec r[PP_MAX]; } pp_slot;
+static int g_pp_on, g_pp_rec = -1, g_pp_ok = -1;
+static double g_pp_tick_ns;
+static PFN_vkCmdWriteTimestamp2 g_pp_ts2;
+static PFN_vkCmdResetQueryPool g_pp_reset;
+static PFN_vkGetQueryPoolResults g_pp_get;
+static pp_slot g_pp[PP_SLOTS];
+static uint64_t g_pp_last_frame = UINT64_MAX;
+static void pp_init(void) {
+    if (g_pp_ok >= 0) return;
+    g_pp_ok = 0;
+    if (!V.dev || !V.props.limits.timestampComputeAndGraphics || V.props.limits.timestampPeriod <= 0.0f) return;
+    g_pp_ts2 = (PFN_vkCmdWriteTimestamp2)vk.vkGetDeviceProcAddr(V.dev, "vkCmdWriteTimestamp2");
+    g_pp_reset = vk.vkCmdResetQueryPool;
+    g_pp_get = vk.vkGetQueryPoolResults;
+    if (!g_pp_ts2 || !g_pp_reset || !g_pp_get) return;
+    g_pp_tick_ns = (double)V.props.limits.timestampPeriod;
+    VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = PP_MAX * 2};
+    for (int i = 0; i < PP_SLOTS; i++) {
+        if (vk.vkCreateQueryPool(V.dev, &ci, NULL, &g_pp[i].qp)) {
+            for (int j = 0; j < i; j++) { vk.vkDestroyQueryPool(V.dev, g_pp[j].qp, NULL); g_pp[j].qp = VK_NULL_HANDLE; }
+            return;
+        }
+    }
+    g_pp_ok = 1;
+    VLOGQ(perf, "pass prof: enabled (vkCmdWriteTimestamp2, period %.3f ns, every 60 frames, read +3 frames)", g_pp_tick_ns);
+}
+static void pp_harvest(uint64_t cur_frame) {
+    uint64_t done = vka_done();
+    for (int s = 0; s < PP_SLOTS; s++) {
+        pp_slot *ps = &g_pp[s];
+        if (ps->state != 2 || cur_frame < ps->frame + 3 || done < ps->fence) continue;
+        if (ps->n <= 0) { ps->state = 0; continue; }
+        uint64_t ts[PP_MAX * 2];
+        VkResult r = g_pp_get(V.dev, ps->qp, 0, (uint32_t)(ps->n * 2), (size_t)(ps->n * 2) * sizeof(uint64_t), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (r == VK_NOT_READY) continue;
+        if (r == VK_SUCCESS) {
+            typedef struct { uint32_t w, h, draws, mesh_draws, cnt; int32_t fmt; uint8_t is_comp; double ms; } agg_t;
+            agg_t ag[PP_MAX]; int na = 0; double tot = 0.0;
+            for (int i = 0; i < ps->n; i++) {
+                uint64_t t0 = ts[2 * i], t1 = ts[2 * i + 1];
+                double ms = (t1 > t0) ? (double)(t1 - t0) * g_pp_tick_ns / 1e6 : 0.0;
+                tot += ms;
+                const pp_rec *pr = &ps->r[i];
+                int k = 0;
+                for (; k < na; k++)
+                    if (ag[k].w == pr->w && ag[k].h == pr->h && ag[k].fmt == pr->fmt && ag[k].is_comp == pr->is_comp) break;
+                if (k == na) { ag[na++] = (agg_t){pr->w, pr->h, pr->draws, pr->mesh_draws, 1, pr->fmt, pr->is_comp, ms}; }
+                else { ag[k].draws += pr->draws; ag[k].mesh_draws += pr->mesh_draws; ag[k].cnt++; ag[k].ms += ms; }
+            }
+            for (int i = 0; i < na; i++) for (int j = i + 1; j < na; j++)
+                if (ag[j].ms > ag[i].ms) { agg_t tmp = ag[i]; ag[i] = ag[j]; ag[j] = tmp; }
+            int top = na < 10 ? na : 10;
+            VLOG("passprof frame %llu: total=%.2f ms (%d brackets, %d keys, top %d)",
+                 (unsigned long long)ps->frame, tot, ps->n, na, top);
+            for (int i = 0; i < top; i++) {
+                double pct = tot > 0.0 ? ag[i].ms * 100.0 / tot : 0.0;
+                VLOG("  #%d %ux%u fmt=%d%s: %.2f ms (%.1f%%) draws=%u mesh=%u (x%u)",
+                     i + 1, ag[i].w, ag[i].h, (int)ag[i].fmt, ag[i].is_comp ? " [CS]" : "",
+                     ag[i].ms, pct, ag[i].draws, ag[i].mesh_draws, ag[i].cnt);
+            }
+        }
+        ps->state = 0; ps->n = 0; ps->open_i = -1;
+    }
+}
+static void pp_sub_begin(VkCommandBuffer cb) {
+    uint64_t vka_frame(void);
+    g_pp_on = VKA_ENV("DM_OPT_PASS_PROF", 0) != 0;
+    if (!g_pp_on) { g_pp_rec = -1; return; }
+    pp_init();
+    if (g_pp_ok <= 0) { g_pp_rec = -1; return; }
+    uint64_t f = vka_frame();
+    pp_harvest(f);
+    if (g_pp_rec >= 0) {
+        if (g_pp[g_pp_rec].frame != f) { g_pp[g_pp_rec].state = 2; g_pp[g_pp_rec].open_i = -1; g_pp_rec = -1; }
+        else { g_pp[g_pp_rec].fence = vka_rp_fence(); return; }
+    }
+    if (f != g_pp_last_frame && (f % 60) == 0) {
+        int slot = -1;
+        for (int i = 0; i < PP_SLOTS; i++) if (g_pp[i].state == 0) { slot = i; break; }
+        if (slot >= 0) {
+            vka_enc_sync();
+            g_pp_reset(cb, g_pp[slot].qp, 0, PP_MAX * 2);
+            g_pp[slot].state = 1; g_pp[slot].frame = f; g_pp[slot].fence = vka_rp_fence();
+            g_pp[slot].n = 0; g_pp[slot].open_i = -1;
+            g_pp_rec = slot; g_pp_last_frame = f;
+        }
+    }
+}
+static inline void pp_begin(VkCommandBuffer cb, uint32_t w, uint32_t h, int32_t fmt, int is_comp) {
+    if (g_pp_rec < 0) return;
+    pp_slot *ps = &g_pp[g_pp_rec];
+    if (ps->n >= PP_MAX || ps->open_i >= 0) return;
+    int idx = ps->n++;
+    ps->r[idx] = (pp_rec){w, h, 0, 0, fmt, (uint8_t)is_comp};
+    ps->open_i = idx; ps->fence = vka_rp_fence();
+    vka_enc_sync();
+    g_pp_ts2(cb, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, ps->qp, (uint32_t)(idx * 2));
+}
+static inline void pp_end(VkCommandBuffer cb) {
+    if (g_pp_rec < 0) return;
+    pp_slot *ps = &g_pp[g_pp_rec];
+    if (ps->open_i < 0) return;
+    int idx = ps->open_i; ps->open_i = -1; ps->fence = vka_rp_fence();
+    vka_enc_sync();
+    g_pp_ts2(cb, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, ps->qp, (uint32_t)(idx * 2 + 1));
+}
+static inline void pp_note_draw(int is_mesh) {
+    if (g_pp_rec < 0) return;
+    pp_slot *ps = &g_pp[g_pp_rec];
+    if (ps->open_i >= 0) { ps->r[ps->open_i].draws++; if (is_mesh) ps->r[ps->open_i].mesh_draws++; }
+}
 static int g_inst_on;   // DM_VK_INSTANCE (the instanced runs below)
 // The instanced runs' per-instance table is vertex input location INST_LOC at binding INST_BIND (below): valid only on a device whose maxVertexInputAttributes and
 // maxVertexInputBindings are above them (Vulkan guarantees 16; Turnip and Qualcomm's driver report 32). Past a limit the driver's behaviour is undefined: DM_VK_INSTANCE
@@ -239,6 +357,7 @@ void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     }
     g_vin_skip = VKA_ENV("DM_VK_VIN_SKIP", 1);
     g_vattr_clear = VKA_ENV("DM_VK_VATTR_CLEAR", 1);
+    pp_sub_begin(cb);
     vka_draw_slot_done(g_slot);
     { uint64_t p = vksh_surplus(&g_dp_free, now_ns()); if (p && vk.vkDestroyDescriptorPool) vk.vkDestroyDescriptorPool(V.dev, (VkDescriptorPool)p, NULL); }
     vka_pso_save(0);
@@ -597,6 +716,7 @@ void vka_rp_end(void) {
     g_zlog_pass = 0;
     vka_oq_pass_end();   // an occlusion query active in the pass ends inside it
     if (R.classic) vk.vkCmdEndRenderPass(g_cb); else vk.vkCmdEndRendering(g_cb);
+    pp_end(g_cb);
     vka_barrier_narrow(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                        VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -865,6 +985,10 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         for (int i = 0; i < n && bn < sizeof b; i++) if (ca[i].imageView) bn += (size_t)snprintf(b + bn, sizeof b - bn, " c%d:%d%s", i, R.cf[i], ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "C" : "");
         if (dp || sp) snprintf(b + bn, bn < sizeof b ? sizeof b - bn : 0, " d:%d%s", R.df ? R.df : R.sf, (dp ? dp : sp)->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? "C" : "");
         vka_gp_pass(b);
+    }
+    if (g_pp_rec >= 0) {
+        int32_t pfmt = n > 0 && ca[0].imageView ? (int32_t)R.cf[0] : (int32_t)(R.df ? R.df : R.sf);
+        pp_begin(g_cb, aw, ah, pfmt, 0);
     }
     R.classic = 0;
     if (vka_classic_rp()) {   // DM_VK_CLASSIC_RP: the same pass as a VkRenderPass with an imageless framebuffer
@@ -3863,6 +3987,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         crash_pixel = sh[1] ? sh[1]->key : 0;
     }
     g_draws++;
+    if (g_pp_rec >= 0 && emitted) pp_note_draw(mesh || memu_e);
     if (capture && vka_tf_written()) capture = -capture;
     if (icand && !istart && !RUN.open) { if (inst_snap(&g_ia, p, i_ib, i_io, i_it, di, d)) g_ia.mark = vka_enc_total(); } else g_ia.valid = 0;   // a run may start from this draw
     PT(8);
@@ -4533,11 +4658,13 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         }
     }
     vk.vkCmdBindPipeline(g_cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+    if (g_pp_rec >= 0) pp_begin(g_cb, dp->ind ? 0u : (uint32_t)(dp->x > 0 ? dp->x : 0), dp->ind ? 0u : (uint32_t)(dp->y > 0 ? dp->y : 0), dp->ind ? -1 : (dp->z > 0 ? dp->z : 0), 1);
     if (dp->ind) vk.vkCmdDispatchIndirect(g_cb, ib, io);
     else if (dp->x > 0 && dp->y > 0 && dp->z > 0) {
         if (sb && (uint64_t)dp->x * dp->y * dp->z > ns) spill_dispatch((uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z, ns);
         else vk.vkCmdDispatch(g_cb, (uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z);
     }
+    if (g_pp_rec >= 0) pp_end(g_cb);
     if (dp->ind || (dp->x > 0 && dp->y > 0 && dp->z > 0)) outputs_written();
     if (shot && vka_tex_pfb_capture(g_cb, vka_rp_fence(), shot)) {
         captured = shot;
