@@ -56,13 +56,15 @@ static void pp_init(void) {
     if (!V.dev || !V.props.limits.timestampComputeAndGraphics || V.props.limits.timestampPeriod <= 0.0f) return;
     g_pp_ts2 = (PFN_vkCmdWriteTimestamp2)vk.vkGetDeviceProcAddr(V.dev, "vkCmdWriteTimestamp2");
     g_pp_reset = vk.vkCmdResetQueryPool;
-    g_pp_get = vk.vkGetQueryPoolResults;
-    if (!g_pp_ts2 || !g_pp_reset || !g_pp_get) return;
+    g_pp_get = (PFN_vkGetQueryPoolResults)vk.vkGetDeviceProcAddr(V.dev, "vkGetQueryPoolResults");
+    PFN_vkCreateQueryPool pp_create = (PFN_vkCreateQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkCreateQueryPool");
+    PFN_vkDestroyQueryPool pp_destroy = (PFN_vkDestroyQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkDestroyQueryPool");
+    if (!g_pp_ts2 || !g_pp_reset || !g_pp_get || !pp_create || !pp_destroy) return;
     g_pp_tick_ns = (double)V.props.limits.timestampPeriod;
     VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = PP_MAX * 2};
     for (int i = 0; i < PP_SLOTS; i++) {
-        if (vk.vkCreateQueryPool(V.dev, &ci, NULL, &g_pp[i].qp)) {
-            for (int j = 0; j < i; j++) { vk.vkDestroyQueryPool(V.dev, g_pp[j].qp, NULL); g_pp[j].qp = VK_NULL_HANDLE; }
+        if (pp_create(V.dev, &ci, NULL, &g_pp[i].qp)) {
+            for (int j = 0; j < i; j++) { pp_destroy(V.dev, g_pp[j].qp, NULL); g_pp[j].qp = VK_NULL_HANDLE; }
             return;
         }
     }
