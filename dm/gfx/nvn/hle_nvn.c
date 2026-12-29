@@ -472,6 +472,7 @@ static shp_info g_shp[SHP_MAX];                                  // (under g_shp
 static _Atomic int g_shp_n; static _Atomic uint32_t g_shp_seq; static pthread_mutex_t g_shp_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_shk_n[SHK_N], g_shk_b[SHK_N]; static int g_shp_over;   // (under g_shp_mu)
 static int g_shp_place = -1, g_shp_log;   // DM_VK_PLACE_SHADER_POOLS, DM_VK_SHPOOL_LOG
+static _Atomic int g_shp_data;            // a333202f/616cdcca: 1 once >50% of >=4 live shader-code pools have data uses
 static int shp_on(void) {
     if (g_shp_place < 0) {
 #ifdef __ANDROID__
@@ -564,11 +565,32 @@ static int shp_use(int k, uint64_t a, uint64_t n, uint64_t *plo, uint64_t *pn) {
     if (plo) { *plo = a; *pn = len; }
     return data ? 2 : 1;
 }
-static int shp_skip(int k, uint64_t a, uint64_t n) { return shp_use(k, a, n, NULL, NULL) == 1 && !g_shp_place; }   // a program-address use not placed for (gate 0)
+static int shp_skip(int k, uint64_t a, uint64_t n) { return shp_use(k, a, n, NULL, NULL) == 1 && !g_shp_place && !atomic_load(&g_shp_data); }   // a program-address use not placed for (gate 0)
+// a333202f/e87308fc/616cdcca: games that keep data in most of their shader-code pools (>=4 live, >50% named by data commands) get all of them placed whole under g_shp_mu.
+static void shp_mixed(void) {
+    pthread_mutex_lock(&g_shp_mu);
+    if (atomic_load(&g_shp_data)) { pthread_mutex_unlock(&g_shp_mu); return; }
+    int c = atomic_load_explicit(&g_shp_n, memory_order_relaxed), nd = 0;
+    for (int i = 0; i < c; i++) if (g_shp[i].data) nd++;
+    if (c < 4 || nd * 2 <= c) { pthread_mutex_unlock(&g_shp_mu); return; }
+    int np = 0; uint64_t all = 0;
+    for (int i = 0; i < c; i++)
+        if (g_shp[i].kinds & (1u << SHK_ADDR | 1u << SHK_BUFOBJ)) {
+            uint64_t lo = atomic_load_explicit(&g_shp_lo[i], memory_order_relaxed);
+            mtl_pool_need((const void *)(uintptr_t)lo, g_shp[i].size, "a shader-code pool of a game that keeps data in them");
+            all += g_shp[i].size; np++;
+        }
+    atomic_store(&g_shp_data, 1);
+    pthread_mutex_unlock(&g_shp_mu);
+    LOGQ(nvn, "[nvn] shader-code pools: %d of %d live pools hold data, placed %d pools (%.1f MiB) whole on the GPU", nd, c, np, all / 1048576.0);
+}
 // A command recorded with an address (the record functions below): with the table on, a data use in a shader-code pool; placed there under DM_VK_PLACE_SHADER_POOLS=0
 static void shp_bind_slow(int k, uint64_t a, uint64_t n) {
     uint64_t pa, pn;
-    if (shp_use(k, a, n, &pa, &pn) == 2 && !g_shp_place) mtl_pool_need((const void *)(uintptr_t)pa, pn, "a command naming an address in a shader-code pool");
+    if (shp_use(k, a, n, &pa, &pn) == 2 && !g_shp_place) {
+        if (!atomic_load(&g_shp_data)) shp_mixed();
+        mtl_pool_need((const void *)(uintptr_t)pa, pn, "a command naming an address in a shader-code pool");
+    }
 }
 #ifdef __ANDROID__
 // Cheap rejection for ordinary bindings. These bounds only expand; the live reservation is checked under g_vp_mu.

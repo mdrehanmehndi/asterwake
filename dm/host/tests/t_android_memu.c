@@ -410,7 +410,7 @@ int main(void) {
     {   // the converted triangle mesh stores every word of its outputs into the arena: 4 (position) + 1 (z again) + 4 (location 0) + 1 (location 2's component) + 3 (indices)
         const char *env = getenv("DM_VK_MESH_PAYLOAD_DIRECT");
         char *saved = env ? strdup(env) : NULL;
-        unsetenv("DM_VK_MESH_PAYLOAD_DIRECT");
+        setenv("DM_VK_MESH_PAYLOAD_DIRECT", "0", 1);
         size_t n; uint32_t *o = vka_memu_cs(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, 0, &n, err, sizeof err);
         CHECK(o && count_op(o, n, 62) >= 13, "13 word stores into the arena at least (%d stores)", o ? count_op(o, n, 62) : -1);
         if (o) t_task_reads(o, n, 0);
@@ -429,7 +429,7 @@ int main(void) {
         free(o1);
         // The guard is fixed at first conversion. Direct payload reads bypass the copy loop.
         setenv("DM_VK_MEMU_TASK_GUARD", "0", 1);
-        setenv("DM_VK_MESH_PAYLOAD_DIRECT", "1", 1);
+        unsetenv("DM_VK_MESH_PAYLOAD_DIRECT");   // the default (2c5e74b5)
         o1 = vka_memu_cs(MEMU_MESH_TRI, sizeof MEMU_MESH_TRI / 4, 0, &n1, err, sizeof err);
         CHECK(o1 && validate(o1, n1, "tri_direct"), "direct mesh payload valid (%s)", err);
         if (o1) t_task_reads(o1, n1, 1);

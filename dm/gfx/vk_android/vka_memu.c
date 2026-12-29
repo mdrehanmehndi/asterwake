@@ -81,8 +81,22 @@ static vka_shader *memu_make_cs(vka_shader *s, int gl, int soa, int trial, int *
     uint32_t hw_half = V.props.limits.maxComputeSharedMemorySize / 2u;
     if (hw_half && max_lds > hw_half) max_lds = hw_half;
     uint32_t *w = vka_shader_memu_words(s, &nb, err, sizeof err);
-    uint32_t *fz = w ? vka_spv_spec_freeze(w, nb / 4, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)gl, &fn) : NULL;   // (folded: Qualcomm's lanes read 0 in a compute module with a specialization constant)
-    uint32_t *o = w ? vka_memu_cs_ex(fz ? fz : w, fz ? fn : nb / 4, soa, pack_on, max_lds, &packed, &on, err, sizeof err) : NULL;
+    // Upstream v2.0.2: early-stop empty task/mesh workgroups (113ac60c) and write mesh vertices straight to arena without workgroup copy (789a01a1).
+    size_t en = 0, vn = 0;
+    uint32_t *ew = w && VKA_ENV("DM_VK_EARLY_OUT", 1) && (V.subgroup_ops & VK_SUBGROUP_FEATURE_VOTE_BIT) ? vka_spv_early(w, nb / 4, &en) : NULL;
+    uint32_t *vw = w && s->e->stage == DMSH_VK_STAGE_MS && VKA_ENV("DM_VK_MEMU_VSTORE", 1) ? vka_spv_vstore(ew ? ew : w, ew ? en : nb / 4, &vn) : NULL;
+    const struct { const uint32_t *w; size_t n; } form[3] = {{vw, vn}, {ew, en}, {w, nb / 4}};
+    uint32_t *fz = NULL, *o = NULL;
+    for (int i = 0; i < 3 && w && !o; i++) {
+        const uint32_t *x = form[i].w; size_t xn = form[i].n;
+        if (!x) continue;
+        packed = 0;
+        free(fz);
+        fz = vka_spv_spec_freeze(x, xn, DMSH_VK_SPEC_GL_DEPTH, (uint32_t)gl, &fn);   // (folded: Qualcomm's lanes read 0 in a compute module with a specialization constant)
+        o = vka_memu_cs_ex(fz ? fz : x, fz ? fn : xn, soa, pack_on, max_lds, &packed, &on, err, sizeof err);
+        if (o && i == 0) { static _Atomic int nv; int q = atomic_fetch_add(&nv, 1) + 1; if (!(q & (q - 1))) VLOGQ(shader, "%s shader %016llx: writes its vertices without a copy in workgroup memory (DM_VK_MEMU_VSTORE; %d so far)", stage_name(s->e->stage), (unsigned long long)s->key, q); }
+        if (o && i < 2 && ew) { static _Atomic int ne; int c = atomic_fetch_add(&ne, 1) + 1; if (!(c & (c - 1))) VLOGQ(shader, "%s shader %016llx: a workgroup that draws nothing stops early (DM_VK_EARLY_OUT; %d so far)", stage_name(s->e->stage), (unsigned long long)s->key, c); }
+    }
     // Alpine v2.0.840: rewrite half-subgroup shuffles to two broadcasts + select on 64-lane subgroups (DM_OPT_MESH_PAIR=1, DM_VK_HALF_BCAST).
     if (o && VKA_ENV("DM_OPT_MESH_PAIR", 1) && VKA_ENV("DM_VK_HALF_BCAST", V.driver_id == VK_DRIVER_ID_MESA_TURNIP) &&
         (V.subgroup_ops & VK_SUBGROUP_FEATURE_BALLOT_BIT) && V.subgroup_min == 64 && V.subgroup_max == 64) {
@@ -96,7 +110,7 @@ static vka_shader *memu_make_cs(vka_shader *s, int gl, int soa, int trial, int *
         }
     }
     VkShaderModule mod = o ? make_module(o, on) : VK_NULL_HANDLE;
-    free(w); free(fz); free(o);
+    free(w); free(ew); free(vw); free(fz); free(o);
     if (!mod) { static _Atomic int n; if (!trial && atomic_fetch_add(&n, 1) < 16) VRED("%s shader %016llx: its compute form not made (%s); its draws are skipped", stage_name(s->e->stage), (unsigned long long)s->key, err[0] ? err : "vkCreateShaderModule failed"); return NULL; }
     if (!trial && s->e->stage == DMSH_VK_STAGE_MS) {
         if (packed) vka_memu_n_pack64++; else if (pack_on) vka_memu_n_pack64_skip++;
@@ -358,12 +372,14 @@ int vka_memu_arena(VkCommandBuffer cb, VkBuffer *buf, VkBuffer *ctl, uint32_t *c
         // Alpine v2.0.854 arena compact (DM_OPT_GRASS_MEM=1 / DM_VK_MESH_ARENA_COMPACT=1): shrink an oversized shared arena
         // back down in 8 MiB steps (2M words) with 4 MiB headroom (1M words) after a transient spike once peak demand stays
         // <= half its size for DM_VK_MESH_ARENA_SHRINK_MS (default 10000 ms). Retires old buffer to g_old[] with no GPU wait.
+        // Minimum shrink floor raised to 48 MiB (12M words) so camera pans needing 20-34 MiB never drop mesh geometry.
         if (g_big.buf && g_big.words > start && VKA_ENV("DM_OPT_GRASS_MEM", 1) && VKA_ENV("DM_VK_MESH_ARENA_COMPACT", 1)) {
             int shrink_ms = VKA_ENV("DM_VK_MESH_ARENA_SHRINK_MS", 10000);
-            uint32_t step = 2u << 20, headroom = 1u << 20;
-            uint64_t want_w = g_big_shrink_peak ? g_big_shrink_peak + headroom : (uint64_t)start;
+            uint32_t step = 2u << 20, headroom = 1u << 20, floor_w = 12u << 20;   // 48 MiB floor (uint32 words)
+            if (floor_w < start) floor_w = start;
+            uint64_t want_w = g_big_shrink_peak ? g_big_shrink_peak + headroom : (uint64_t)floor_w;
             uint32_t target = (uint32_t)(((want_w + step - 1) / step) * step);
-            if (target < start) target = start;
+            if (target < floor_w) target = floor_w;
             if (target > maxw) target = maxw;
             if (shrink_ms > 0 && g_big_shrink_peak * 2 <= g_big.words && target < g_big.words) {
                 uint64_t now = memu_now_ns();

@@ -153,6 +153,7 @@ typedef struct {
     VkSemaphore tl;                                 // the timeline: value n = submission n has completed
     pthread_mutex_t qmu;                            // the queue is shared by the submit and present threads
     int sparse_res;                                 // sparse residency images can be made (vka_sparse.c): binding on the queue, 2D residency, standard block shape, strict non-resident reads
+    int comp_ctl;                                   // compression can be turned off per image (VK_EXT_image_compression_control; 5b8c98db D16 array UBWC fix)
     uint64_t tl_queued;                             // the highest timeline value a vkQueueSubmit so far signals (under qmu): what a later submission on the queue may wait for
     int tl_host;                                    // the GPU signals no timeline: submissions get fences and the host signals their values (vka_dev.c "Host-signalled timelines")
 } vka_dev;
@@ -374,6 +375,7 @@ typedef struct vka_img {
     uint64_t first_fence;    // the fence of the part that holds its first content (vka_tex.c img_first_use; 0: none yet): a pool slot that named another image names it once the parts before that one are done (slot_late_locked)
     uint64_t named_frame;    // the frame a texture ID was last found to name it, unused and its storage written (vka_tex.c reup_unused)
     uint64_t pfb_frame;      // the frame the GPU last read it through the texture pool (vka_tex.c pfb_hit; 0 = never): evicted, its slot reads 0 for a frame when read again
+    uint64_t atlas_bytes;    // 0167bc5d: nonzero when made ahead by DM_VK_ATLAS_PREFETCH (counted in g_atlas_bytes)
     uint8_t pool_named;      // a slot of the sampled pool table was written with a view of it (write_tex): parts in flight may read it through the pool until that slot is written again (mtl_tex_release)
     int no_storage;          // remaking it with storage use was refused (img_storage_upgrade): not tried again
     int holds;               // references taken from outside the recording thread (vka_tex_acquire / vka_tex_ref: the present, frame generation, capture), which read img unlocked: the image is not remade while held (img_storage_upgrade)
@@ -747,7 +749,8 @@ void vka_rp_refused(VkRenderPass rp, VkResult r);   // the driver refused a whol
 void vka_rp_crash_note(uint64_t rp);   // the crash report's line on a render pass being begun (signal handler)
 int vka_state_op(vka_dstate *d, uint32_t op, const void *a);   // 1 = a state record, taken
 // The render pass the draws of a submission go into: opened at a draw, closed by anything that is not a draw or state (vka_rp_end), and by a new SET_RT
-void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot);    // the slot's per-draw descriptor sets are free again (its last fence is done)
+void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot);
+void vka_draw_slot_done(unsigned slot);    // the slot's per-draw descriptor sets are free again (its last fence is done)
 void vka_rp_end(void);
 int vka_rp_split_ok(const p_set_rt *rt, int has_rt);
 void vka_draw_cb_switch(VkCommandBuffer cb);

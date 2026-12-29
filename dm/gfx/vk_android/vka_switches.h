@@ -139,7 +139,16 @@
     X(DM_VK_FSR4_POWER,           VKS_AT_USE, restart, present, "", 0, "Android FSR 4.1 Lite HTP power request, balanced for Auto or burst for benchmarks") \
     X(DM_VK_FSR4_RCAS,            2, live, present, "", 0, "Android FSR 4.1 Lite RCAS sharpness in stops (2)") \
     X(DM_VK_FSR4_SHARP,           0, live, present, "", 0, "Android FSR 4.1 Lite model sharpness (0)") \
-    X(DM_VK_OOT_LIGHT_ATLAS_PREFETCH, 0, live, tex, "", 0, "1: prepare Hyrule Field's baked-lighting atlases when their sampled pool slots are written") \
+    X(DM_VK_ATLAS_PREFETCH,      1, live, tex, "", 0, "0: do not make baked-lighting and data atlases when their sampled pool slot is written (0167bc5d)") \
+    X(DM_VK_D16_ARRAY_UBWC,      0, restart, tex, "", 0, "1: D16 depth arrays that are drawn into and sampled keep their compression on Turnip Adreno 7xx (5b8c98db)") \
+    X(DM_VK_DREAD_KEEP,          1, live, draw, "", 0, "1: a draw that writes depth goes on in a pass that sampled the depth; 2: also after same targets reset (7cae4e75)") \
+    X(DM_VK_EARLY_OUT,           1, restart, shader, "", 0, "0: a mesh or task shader run through compute keeps running workgroups that draw nothing (113ac60c)") \
+    X(DM_VK_LOW_BITS,            1, restart, shader, "", 0, "0: integer results of a shader that follow from constants alone stay arithmetic (a243b709)") \
+    X(DM_VK_MEMU_VSTORE,         1, restart, shader, "", 0, "0: a mesh shader run through compute keeps a copy of its vertices in workgroup memory (789a01a1)") \
+    X(DM_VK_PRESENT_HANDOFF,     1, live, present, "", 0, "0: hold the queue lock through Android's queueBuffer wait in vkQueuePresentKHR (2eeef931)") \
+    X(DM_VK_RAWGROUP,            VKS_AT_USE, restart, shader, "", 0, "1 (default Turnip) / 2 (with chunk hints) / 0: batch raw global memory loads up to 8 per check (dfdaefa3)") \
+    X(DM_VK_SAME_SIZE,           1, restart, shader, "", 0, "0: same-size screen-linear 2D reads keep interpolated UVs instead of snapping to gl_FragCoord (333033bd)") \
+    X(DM_VK_OOT_LIGHT_ATLAS_PREFETCH, 0, live, tex, "", 0, "1: legacy alias for DM_VK_ATLAS_PREFETCH on Ocarina of Time") \
     X(DM_VK_ENC,                 1, live, sync, "", 0, "0: the replay makes its vkCmd* calls itself instead of through the command encoder thread (vka_enc.c,...") \
     X(DM_VK_ENC_BATCH,           4096, live, sync, "", 0, "=<bytes>: the replay feeds the command encoder thread in batches of that many bytes instead of waking it for...") \
     X(DM_VK_ENC_SPIN,            200, live, sync, "", 0, "=<us>: how long the command encoder thread and the replay thread wait for each other on WFE before they sleep...") \
@@ -211,7 +220,7 @@
     X(DM_VK_GS_SPV,              VKS_AT_USE, env, host, "", 0, "(read outside vk_android) =<file>: a geometry shader SPIR-V module t_android_spvpatch runs the memory write claim rewrite on and checks") \
     X(DM_VK_GUEST_FPCR,          VKS_AT_USE, restart, dev, "", 0, "1: the replay's threads and the driver's compiles (device creation, shader modules, pipelines) keep the FPCR...") \
     X(DM_VK_GW_HOSTWRITE,        0, live, tex, "", 1, "=<mode>: what a CPU write into a GPU-written image does (experiment)") \
-    X(DM_VK_GW_HOSTWRITE_LOG,    64, live, tex, "", 1, "=<n> (default 64): with DM_VK_GW_HOSTWRITE, the most lines") \
+    X(DM_VK_GW_HOSTWRITE_LOG,    0, live, tex, "", 1, "=<n> (default 0): with DM_VK_GW_HOSTWRITE, the most lines") \
     X(DM_VK_GW_SORT_KEEP,        1, live, tex, "", 0, "0: the live images are sorted by storage address again at every submission start with a done GPU write into...") \
     X(DM_VK_HALF_BCAST,          V.driver_id == VK_DRIVER_ID_MESA_TURNIP, restart, shader, "", 0, "0 / 1 / =<stage mask>: half-subgroup shuffles as two broadcasts and a select in task and mesh shaders (1)...") \
     X(DM_VK_HANG_EXIT,           1, live, sync, "", 0, "0: after a GPU hang the game runs on without the GPU instead of the host exiting") \
@@ -320,7 +329,7 @@
     X(DM_VK_MESH_IND,            1, live, shader, "", 0, "0: draws an indirect mesh draw from its NVN2 record itself (x = count, y = first workgroup: nothing drawn)...") \
     X(DM_VK_MESH_LOG,            0, live, shader, "1", 0, "1: logs each task / mesh / pixel shader triple of a mesh draw once, with its first draw's workgroup count and...") \
     X(DM_VK_MESH_OCCLUSION,      0, live, shader, "", 0, "1: a batch of mesh draws through compute with a task shader the profile's mesh_occlusion lists builds a depth...") \
-    X(DM_VK_MESH_PAYLOAD_DIRECT, VKS_AT_USE, env, shader, "", 0, "1: enables direct mesh payload reads for shader accesses the compute translator can resolve.") \
+    X(DM_VK_MESH_PAYLOAD_DIRECT, 1, env, shader, "", 0, "0: a mesh shader run as compute copies its whole payload first instead of reading the words it uses.") \
     X(DM_VK_MESH_PREPASS_DEPTH,  1, live, shader, "", 0, "0: the mesh_prepass_cut workaround without its depth draw: the colour pass tests LEQUAL instead of EQUAL and...") \
     X(DM_VK_MESH_PREPASS_SIDE,   1, live, shader, "", 0, "0: with the mesh_prepass_cut workaround, a cut prepass draw whose task or mesh shader writes guest memory is...") \
     X(DM_VK_MESH_PREPASS_SKIP,   -1, live, shader, "", 0, "0 / 1: the profile's mesh_prepass_cut workaround: 0 draws the listed depth-only mesh prepass draws as the...") \
@@ -519,7 +528,7 @@
     X(DM_VK_TEX_PEEK_LINES,      400, live, tex, "", 0, "=<n>: with DM_VK_TEX_PEEK, the most lines logged in a run (default 400)") \
     X(DM_VK_TEX_RELOAD,          VKS_AT_USE, live, tex, "", 1, "=<serial>[,...]: reloads those textures from guest memory once per change") \
     X(DM_VK_TEX_RETYPE,          1, live, tex, "", 0, "0: a graphics stage's float textures and images bound to texture views of an integer format (R16G16_UINT,...") \
-    X(DM_VK_TEX_SCOPED,          0, restart, tex, "", 0, "Expire views by texture serial bucket when a mapping is removed.") \
+    X(DM_VK_TEX_SCOPED,          1, restart, tex, "", 0, "Expire views by texture serial bucket when a mapping is removed.") \
     X(DM_VK_TEX_SOFT,            VKS_AT_USE, live, tex, "", 0, "0 / 1: overrides the profile's tex_soft (on by default; Game settings › Texture detail Full is 0): large block-compressed...") \
     X(DM_VK_TEX_SOFT_LEVELS,     VKS_AT_USE, live, tex, "", 0, "=<n>: how many of the finest levels a soft texture (DM_VK_TEX_SOFT) leaves out, 1 to 3, at least two levels...") \
     X(DM_VK_TEX_SPV,             VKS_AT_USE, env, host, "", 0, "(read outside vk_android) =<file>:<binding>[,…]: SPIR-V modules and the set 0 binding of a float texture (combined image and sampler,...") \

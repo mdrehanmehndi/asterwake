@@ -2482,3 +2482,71 @@ fail:
     return NULL;
 #undef FAIL
 }
+
+// Upstream v2.0.2 (a243b709): constant-fold low bits of 32-bit integer arithmetic (DM_VK_LOW_BITS)
+static uint32_t lb_zeros(uint32_t n, uint32_t v) { return v ? (uint32_t)__builtin_ctz(v) : n; }
+static int lb_op(uint32_t op, uint32_t len) { return (op == 124 && len == 4) || (len == 5 && (op == 128 || op == 130 || op == 132 || op == 194 || op == 196 || op == 199)); }
+uint32_t *vka_spv_lowbits(const uint32_t *w, size_t nw, size_t *out_nw, int *folds) {
+    *out_nw = 0; *folds = 0;
+    if (nw < 5 || w[0] != 0x07230203 || w[3] > (1u << 22)) return NULL;
+    uint32_t bound = w[3], *val = calloc(bound, 4); uint8_t *bits = calloc(bound, 1), *is32 = calloc(bound, 1);
+    vec_t c = {0}, b = {0}, o = {0}; size_t fn = 0;
+    if (!val || !bits || !is32) goto fail;
+    for (size_t i = 5; i < nw;) {
+        const uint32_t *x = w + i; uint32_t op = x[0] & 0xffff, len = x[0] >> 16;
+        if (!len || i + len > nw) goto fail;
+        i += len;
+        if (op == OpFunction && !fn) fn = i - len;
+        if (op == OpTypeInt && len == 4 && x[1] < bound) is32[x[1]] = x[2] == 32;
+        if (len < 3 || x[1] >= bound || x[2] >= bound || !is32[x[1]]) continue;
+        if (op == OpConstant && len == 4) { bits[x[2]] = 32; val[x[2]] = x[3]; }
+        else if (op == OpConstantNull) bits[x[2]] = 32;
+        if (!fn || !lb_op(op, len) || x[3] >= bound || (len == 5 && x[4] >= bound)) continue;
+        uint32_t n = bits[x[3]], v = val[x[3]], k = len == 5 ? bits[x[4]] : 0, u = len == 5 ? val[x[4]] : 0;
+        if (op == 128 || op == 130) { n = n < k ? n : k; v = op == 128 ? v + u : v - u; }
+        else if (op == 132) { uint32_t p = n + lb_zeros(k, u), q = k + lb_zeros(n, v); n = p < q ? p : q; v *= u; }
+        else if (op == 194 || op == 196) {
+            if (k < 32 || u > 31) continue;
+            if (op == 196) { n += u; v <<= u; } else { n = n == 32 ? 32 : n > u ? n - u : 0; v >>= u; }
+        } else if (op == 199) {
+            if (n < k) { uint32_t t = n; n = k; k = t; t = v; v = u; u = t; }
+            while (k < n && !(v >> k & 1)) k++;
+            n = k; v &= u;
+        }
+        if (n > 32) n = 32;
+        bits[x[2]] = (uint8_t)n; val[x[2]] = n == 32 ? v : v & ((1u << n) - 1);
+        if (n == 32 && (bits[x[3]] < 32 || (len == 5 && bits[x[4]] < 32))) (*folds)++;
+    }
+    if (!*folds) goto fail;
+    for (size_t i = fn; i < nw; i += w[i] >> 16) {
+        const uint32_t *x = w + i; uint32_t len = x[0] >> 16;
+        if (!lb_op(x[0] & 0xffff, len) || x[1] >= bound || x[2] >= bound || !is32[x[1]] || bits[x[2]] != 32) { if (!put_n(&b, x, len)) goto fail; continue; }
+        size_t k = 0; while (k < c.n && (c.w[k + 1] != x[1] || c.w[k + 3] != val[x[2]])) k += 4;
+        uint32_t id = bound + (uint32_t)(k / 4);
+        if ((k == c.n && !put_n(&c, (uint32_t[]){4 << 16 | OpConstant, x[1], id, val[x[2]]}, 4)) || !put_n(&b, (uint32_t[]){4 << 16 | OpCopyObject, x[1], x[2], id}, 4)) goto fail;
+    }
+    if (!put_n(&o, w, fn) || !put_n(&o, c.w, c.n) || !put_n(&o, b.w, b.n)) goto fail;
+    o.w[3] = bound + (uint32_t)(c.n / 4);
+    *out_nw = o.n;
+    goto done;
+fail:
+    free(o.w); o.w = NULL; *folds = 0;
+done:
+    free(val); free(bits); free(is32); free(c.w); free(b.w);
+    return o.w;
+}
+
+#ifndef RLI
+#define RLI(n, op) ((uint32_t)(n) << 16 | (uint32_t)(op))
+#endif
+enum { OpConvertSToF = 111 };
+static int sv_pure(const uint32_t *x, uint32_t glsl) {
+    uint32_t op = x[0] & 0xffff, len = x[0] >> 16;
+    if (op == 12) return len >= 5 && glsl && x[3] == glsl && x[4] != 35 && x[4] != 51;
+    return len >= 4 && (op == 65 || op == 66 || (op >= 79 && op <= 84) || (op >= 109 && op <= 124) || (op >= 126 && op <= 152) || (op >= 154 && op <= 191) || (op >= 194 && op <= 205));
+}
+#include "vka_spv_samesize.inc"
+#include "vka_spv_rawgroup.inc"
+#undef RLI
+#include "vka_spv_early.inc"
+#include "vka_spv_vstore.inc"

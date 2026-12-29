@@ -20,6 +20,7 @@
 #include "game_profile.h"
 #endif
 #include "vka_present_fit.h"
+#include "vka_present_handoff.h"
 #include "vka_rcgpu.h"
 #include "vka_ovl.h"
 #include "vka_cap_btn.h"
@@ -944,6 +945,18 @@ static int swap_create(void) {
          V.display_timing ? ", display timing" : "");
     return 1;
 }
+#ifndef NX_LINUX
+// Upstream v2.0.2 (2eeef931): drop V.qmu right before Android's queueBuffer waits on the previous frame (DM_VK_PRESENT_HANDOFF).
+static vkaho_queue_fn g_queue_buffer; static int g_handoff_ok; static _Thread_local uint64_t t_handoff;
+void vka_qhold_add(int k, uint64_t ns);
+static int queue_buffer(void *window, void *buffer, int fence_fd) {
+    if (t_handoff) {
+        vka_qhold_add(1, now_ns() - t_handoff); t_handoff = 0;
+        pthread_mutex_unlock(&V.qmu);
+    }
+    return g_queue_buffer(window, buffer, fence_fd);
+}
+#endif
 static void window_take(void) {   // g_pmu held
     ANativeWindow *w = g_win_new; uint64_t gen = g_win_gen; g_win_new = NULL;
     pthread_mutex_unlock(&g_pmu);
@@ -957,6 +970,8 @@ static void window_take(void) {   // g_pmu held
         VkResult r = nx_linux_vk_surface(w, V.inst, &g_surf) ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS; VkBool32 ok = VK_FALSE;
 #else
         VkResult r = vk.vkCreateAndroidSurfaceKHR(V.inst, &si, NULL, &g_surf); VkBool32 ok = VK_FALSE;
+        g_handoff_ok = vkaho_hook(w, queue_buffer, &g_queue_buffer);
+        if (!g_handoff_ok) VLOG("present: this window's queueBuffer is not as expected: the queue lock is held through vkQueuePresentKHR (DM_VK_PRESENT_HANDOFF)");
 #endif
         if (!r) vk.vkGetPhysicalDeviceSurfaceSupportKHR(V.pd, V.qf, g_surf, &ok);
         if (r || !ok) { VRED("surface on window %p: %d, present support %d", (void *)w, r, ok); if (!r) vk.vkDestroySurfaceKHR(V.inst, g_surf, NULL); g_surf = VK_NULL_HANDLE; }
@@ -1247,7 +1262,7 @@ static int present_one(const pq_item *it, int generated) {
     void vka_qhold_add(int k, uint64_t ns); uint64_t th0 = now_ns();
     r = vka_hung() ? VK_ERROR_DEVICE_LOST : vk.vkQueueSubmit(V.q, 1, &si, g_fr[k].fence);
     uint64_t th1 = now_ns();
-    VkResult pr = r;
+    VkResult pr = r; int handoff = 0;
     if (!r) {
         // The image's desired present time, chosen here, after the waits above (the frame's timeline value, a gate, the queue lock) and the submission: chosen before them
         // it could be past already when presented (a wait of up to the gate's 30 ms on Turnip), and a failed submission advanced the next frame's time
@@ -1269,13 +1284,20 @@ static int present_one(const pq_item *it, int generated) {
         VkPresentTimeGOOGLE pt = {(uint32_t)it->ticket, want};
         VkPresentTimesInfoGOOGLE ptv = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE, .swapchainCount = 1, .pTimes = &pt};
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = V.display_timing ? &ptv : NULL, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_sdone[idx], .swapchainCount = 1, .pSwapchains = &g_swap, .pImageIndices = &idx};
+#ifndef NX_LINUX
+        t_handoff = g_handoff_ok && VKA_ENV("DM_VK_PRESENT_HANDOFF", 1) ? th1 : 0;
+        handoff = t_handoff != 0;
+#endif
         pr = vk.vkQueuePresentKHR(V.q, &pi);
+#ifndef NX_LINUX
+        handoff = handoff && !t_handoff; t_handoff = 0;
+#endif
     }
     int accepted = pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR;
     if (it->ticket && accepted)
         atomic_store_explicit(&g_last_game_present, it->ticket, memory_order_relaxed);
-    vka_qhold_add(0, th1 - th0); vka_qhold_add(1, now_ns() - th1);
-    pthread_mutex_unlock(&V.qmu);
+    vka_qhold_add(0, th1 - th0);
+    if (!handoff) { vka_qhold_add(1, now_ns() - th1); pthread_mutex_unlock(&V.qmu); }
     g_fr[k].held = im;
     if (!r) vka_ctl_shot_done(g_fr[k].fence);
     if (r == VK_ERROR_DEVICE_LOST || pr == VK_ERROR_DEVICE_LOST) vka_device_lost(r ? "the present's submission" : "vkQueuePresentKHR");

@@ -152,7 +152,7 @@ static struct { uint64_t keep, cap, dry_bytes, dry_frame, keep_frames; } g_img_s
 #define park_once_stale(im, f, pf) 0
 #define gpu_redrawn(im) 0
 #define gpu_allowed(im) 0
-#define vksm_cache_only(map, im, refs) (!(refs))
+#define vksm_cache_only(im, refs) (!(refs))
 """
         code += section("typedef struct { vka_img *im; uint64_t last;", "} prune_ent;") + "} prune_ent;\n"
         code += section("static int prune_cmp(", "\n")

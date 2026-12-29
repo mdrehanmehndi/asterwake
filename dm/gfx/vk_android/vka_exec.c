@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "vka_tstick.h"
+#include "vka_share.h"
 #include "vka_hotfix.h"
 #if __has_include("game_profile.h")
 #include "game_profile.h"
@@ -35,8 +36,13 @@ enum { NQS = 8 };
 static qstate g_qs[NQS]; static int g_nqs;
 enum { NSLOT = 8 };
 enum { NCHUNK = 32 };
-static struct { VkCommandBuffer cb; uint64_t fence; VkCommandBuffer x[NCHUNK]; VkFence vf; int vf_on; } g_slot[NSLOT];   // vf: set when its commit had no timeline signal (vf_on)   // x: the command buffers a submission goes on in once it hands its first part to the queue (chunk)
+static struct { VkCommandBuffer cb; uint64_t fence; int nx, sent; VkCommandBuffer x[NCHUNK]; VkFence vf; int vf_on; } g_slot[NSLOT];   // vf: set when its commit had no timeline signal (vf_on)   // x: the command buffers a submission goes on in once it hands its first part to the queue (chunk)
 static unsigned g_slot_i;
+static uint64_t g_part_freev[NSLOT * NCHUNK]; static vksh_list g_part_free = {.v = g_part_freev, .cap = NSLOT * NCHUNK};   // 0a347c14: shared part cmdbufs
+static void slot_done(unsigned i) {
+    for (int p = 0; p < g_slot[i].nx; p++) vksh_give(&g_part_free, (uint64_t)(uintptr_t)g_slot[i].x[p]);
+    g_slot[i].nx = g_slot[i].sent = 0; vka_draw_slot_done(i);
+}
 static int g_chunk_draws = -1, g_nx; static uint64_t g_chunk_d0;   // chunk(): draws a part, parts this submission, draws at its part's start
 static int g_copy_fmt;
 static VkCommandPool g_pool;
@@ -925,6 +931,8 @@ void vka_rp_sub_begin(void) {
     uint64_t done = vka_done();
     for (unsigned i = 0; i < NSLOT; i++) if (g_slot_ts[i] && g_slot[i].fence <= done) gpu_slot_done(i);
     if (vka_hung()) return;
+    slot_done(k);
+    for (unsigned i = 0; i < NSLOT; i++) if (g_slot[i].sent && g_slot[i].fence <= done) slot_done(i);
     g_cb = g_slot[k].cb;
     if (!replay_begin_buffer(g_cb)) { g_cb = VK_NULL_HANDLE; return; }
     vka_gbar_cb(g_cb);   // the game's barriers between dispatches (vka_gbar.c) follow this command buffer
@@ -1052,13 +1060,14 @@ static void chunk(void) {
     unsigned k = (g_slot_i - 1) % NSLOT;
     parts_peek(k);
     if (vka_hung() || g_nx >= NCHUNK) return;
-    if (!g_slot[k].x[g_nx]) {
+    VkCommandBuffer next = (VkCommandBuffer)(uintptr_t)vksh_take(&g_part_free);
+    if (!next) {
         vka_enc_sync();   // the pool: not while the encoder thread records into one of its command buffers
         if (vka_hung()) return;
         VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = g_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
-        if (vk.vkAllocateCommandBuffers(V.dev, &ai, &g_slot[k].x[g_nx])) { g_slot[k].x[g_nx] = VK_NULL_HANDLE; g_nx = NCHUNK; return; }
+        if (vk.vkAllocateCommandBuffers(V.dev, &ai, &next)) { g_nx = NCHUNK; return; }
     }
-    VkCommandBuffer next = g_slot[k].x[g_nx++];
+    g_slot[k].x[g_nx++] = next; g_slot[k].nx = g_nx;
     // The part's bottom and the next part's top timestamps (the slot's queries were reset at the submission's start, in its first part)
     uint32_t part = g_slot_parts[k]; int ts = g_slot_ts[k] && part < NCHUNK + 1;
     part_arg pe = {g_cb, ts ? k * QPS + 2 * (part - 1) + 1 : UINT32_MAX, gate_take()}, pb = {next, ts ? k * QPS + 2 * part : UINT32_MAX, 0};
@@ -1204,7 +1213,7 @@ static uint64_t sub_commit(uint64_t reserved, int has_sig, uint64_t signal) {
     if (!r && !signal && g_slot[ks].vf) g_slot[ks].vf_on = 1;   // (no fence made: the slot waits for the timeline, as a signalled one)
     g_t_cm_sub += now_ns() - tc1;
     if (!r) g_hrec[fence % NHREC].sub_ns = now_ns();
-    g_slot[(g_slot_i - 1) % NSLOT].fence = fence;
+    g_slot[(g_slot_i - 1) % NSLOT].fence = fence; g_slot[(g_slot_i - 1) % NSLOT].sent = 1;
     if (vka_grid_enabled) vka_grid_commit(r ? 0 : fence);
     if (vka_nan_on() || vka_texstats_on()) vka_nan_commit(fence);
     vka_scratch_retire(fence);

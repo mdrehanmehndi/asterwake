@@ -433,4 +433,25 @@ static inline uint64_t vktl_emerg_budget_ns(uint64_t budget_ns, uint64_t mem_ava
     uint64_t b = mem_avail < emerg / 2 ? 250000000ull : 10000000ull;
     return b > budget_ns ? b : budget_ns;
 }
+// Upstream v2.0.2 (0167bc5d): baked-lighting and data atlas shape/room guard (DM_VK_ATLAS_PREFETCH)
+static inline int vktl_atlas_shape(int bc5, int hdr, int bc7, int array, int layers, int levels, int samples) {
+    if (levels != 1 || samples > 1 || layers < 1) return 0;
+    return array ? layers > 1 && (bc5 || hdr || bc7) : layers == 1 && (bc5 || hdr);
+}
+static inline int vktl_atlas_room(uint64_t held, uint64_t limit) { return !limit || held < limit / 4; }
+// Upstream v2.0.2 (cb283451): advance the sweep start in an address-sorted list using prefix max end
+static inline int vktl_sweep(const uint64_t *end, int n, int from, uint64_t lo) {
+    while (from < n && end[from] <= lo) from++;
+    return from;
+}
+// Local swap-pressure eviction fix: allow RAM saver to evict a whole image whose bytes straddle saver_keep when
+// it is genuinely stale (>= max(keep_frames, VKTL_SHIELD_WINDOW) frames unused) and removing it leaves >= max(ws_bytes, VKTL_FLOOR).
+static inline int vktl_saver_evict_ok(uint64_t total_bytes, uint64_t evict_bytes, uint64_t saver_keep,
+                                      uint64_t ws_bytes, uint64_t cur_frame, uint64_t last_frame, int keep_frames) {
+    uint64_t after = vktl_sub(total_bytes, evict_bytes);
+    if (after >= saver_keep) return 1;
+    uint64_t stale_win = (uint64_t)keep_frames > (uint64_t)VKTL_SHIELD_WINDOW ? (uint64_t)keep_frames : (uint64_t)VKTL_SHIELD_WINDOW;
+    if (!last_frame || cur_frame <= last_frame || cur_frame - last_frame < stale_win) return 0;
+    return after >= vktl_keep_bytes(ws_bytes);
+}
 #endif

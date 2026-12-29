@@ -482,7 +482,38 @@ static VkResult VKAPI_CALL csm_rl(VkDevice d, const VkShaderModuleCreateInfo *ci
              mode == 9 ? "read the sink (diagnostic, wrong picture)" : "read through the entry kept last", mode);
     return r;
 }
-// The outermost hook: every module the host makes is counted (vka_shader_mod_stats), a pixel module's twin with it as one
+// The outermost hook: every module the host makes is counted (vka_shader_mod_stats), a pixel module's twin with it as one.
+// Upstream v2.0.2 (a243b709, dfdaefa3, 333033bd): run DM_VK_LOW_BITS, DM_VK_RAWGROUP, and DM_VK_SAME_SIZE inside csm_lb after csm_pfb_ so twins get them too.
+static PFN_vkCreateShaderModule g_lb_next;
+static VkResult VKAPI_CALL csm_lb(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
+    if (!ci || !ci->pCode || ci->codeSize < 20) return g_lb_next(d, ci, a, m);
+    VkShaderModuleCreateInfo c2 = *ci;
+    size_t on = 0; int folds = 0;
+    uint32_t *lb = VKA_ENV("DM_VK_LOW_BITS", 1) ? vka_spv_lowbits(c2.pCode, c2.codeSize / 4, &on, &folds) : NULL;
+    if (lb) {
+        c2.codeSize = on * 4; c2.pCode = lb;
+        static _Atomic uint64_t made, nf; uint64_t n = atomic_fetch_add(&made, 1) + 1, t = atomic_fetch_add(&nf, (uint64_t)folds) + (uint64_t)folds;
+        if (!(n & (n - 1))) VLOGQ(shader, "low bits: %llu modules, %llu constant integer results folded (DM_VK_LOW_BITS=0 leaves them)", (unsigned long long)n, (unsigned long long)t);
+    }
+    int rg_mode = VKA_ENV("DM_VK_RAWGROUP", V.driver_id == VK_DRIVER_ID_MESA_TURNIP ? 1 : 0);
+    int rg_grp = 0, rg_calls = 0;
+    uint32_t *rg = rg_mode ? vka_spv_rawgroup(c2.pCode, c2.codeSize / 4, rg_mode, &on, &rg_grp, &rg_calls) : NULL;
+    if (rg) {
+        c2.codeSize = on * 4; c2.pCode = rg;
+        static _Atomic uint64_t made, ng, nc; uint64_t n = atomic_fetch_add(&made, 1) + 1, tg = atomic_fetch_add(&ng, (uint64_t)rg_grp) + (uint64_t)rg_grp, tc = atomic_fetch_add(&nc, (uint64_t)rg_calls) + (uint64_t)rg_calls;
+        if (!(n & (n - 1))) VLOGQ(shader, "raw load groups: %llu modules, %llu groups over %llu loads (DM_VK_RAWGROUP=%d)", (unsigned long long)n, (unsigned long long)tg, (unsigned long long)tc, rg_mode);
+    }
+    int ss_reads = 0;
+    uint32_t *ss = VKA_ENV("DM_VK_SAME_SIZE", 1) ? vka_spv_samesize(c2.pCode, c2.codeSize / 4, &on, &ss_reads) : NULL;
+    if (ss) {
+        c2.codeSize = on * 4; c2.pCode = ss;
+        static _Atomic uint64_t made, reads; uint64_t n = atomic_fetch_add(&made, 1) + 1, t = atomic_fetch_add(&reads, (uint64_t)ss_reads) + (uint64_t)ss_reads;
+        if (!(n & (n - 1))) VLOGQ(shader, "same-size reads: %llu pixel modules, %llu reads at the pixel's exact place (DM_VK_SAME_SIZE=0 leaves them)", (unsigned long long)n, (unsigned long long)t);
+    }
+    VkResult r = g_lb_next(d, &c2, a, m);
+    free(lb); free(rg); free(ss);
+    return r;
+}
 static _Atomic uint64_t g_mod_made, g_mod_freed;
 static VkResult VKAPI_CALL csm_pfb(VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *m) {
     VkResult r = csm_rl(d, ci, a, m);
@@ -501,7 +532,7 @@ static void VKAPI_CALL dsm_pfb(VkDevice d, VkShaderModule m, const VkAllocationC
 }
 void vka_shader_pfb_hook(void) {
     if (!vk.vkCreateShaderModule || vk.vkCreateShaderModule == csm_pfb || !vk.vkDestroyShaderModule) return;
-    g_csm_next = vk.vkCreateShaderModule; vk.vkCreateShaderModule = csm_pfb;
+    g_lb_next = vk.vkCreateShaderModule; g_csm_next = csm_lb; vk.vkCreateShaderModule = csm_pfb;
     g_dsm_next = vk.vkDestroyShaderModule; vk.vkDestroyShaderModule = dsm_pfb;
 }
 VkShaderModule vka_shader_pfb_pick(VkShaderModule m, int a2c, int alpha_func) {

@@ -67,15 +67,15 @@ static inline void vksm_del_scoped(vksm *m, vksm_epochs epochs, uint64_t serial)
 // AYN Thor, a 30 s profile) spent 3.2 s of CPU here in nvnTextureFinalize on the game's threads while the replay thread waited 5.5 s for the lock (stalls of 50-140 ms)
 static int vksm_del_im(vksm *m, VKA_SMAP_IM *im) {
     int n = 0; uint32_t want = im->smap_n;
+    smap_ent *own = want ? vksm_get(m, im->serial) : NULL;
+    if (own && own->im == im) { vksm_del_ent(m, own); n++; }
     for (size_t i = 0; n < (int)want && i < m->cap; i++) if (m->e[i].serial && m->e[i].serial != VKSM_TOMB && m->e[i].im == im) { vksm_del_ent(m, &m->e[i]); n++; }
     return n;
 }
 // Each mapped serial owns one image reference. The presentation queue, pending writes,
 // and mip children can retain others after a pool or a cache entry has gone away.
-static int vksm_cache_only(const vksm *m, const VKA_SMAP_IM *im, int refs) {
-    for (size_t i = 0; i < m->cap; i++) if (m->e[i].im == im) refs--;
-    return refs == 0;
-}
+// (ff03e996: O(1) from the image's count instead of walking the whole map twice)
+static int vksm_cache_only(const VKA_SMAP_IM *im, int refs) { return refs == (int)im->smap_n; }
 static void vksm_release_image(vksm *m, VKA_SMAP_IM *im, void (*release)(VKA_SMAP_IM *)) {
     int n = vksm_del_im(m, im);
     while (n-- > 0) release(im);

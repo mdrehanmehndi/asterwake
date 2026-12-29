@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
-typedef struct img { int id, refs; const void *pool; uint32_t smap_n; } img;   // smap_n: the image's entries (vka_smap.h)
+typedef struct img { int id, refs; uint64_t serial; const void *pool; uint32_t smap_n; } img;   // serial, smap_n: the image's entries (vka_smap.h)
 #define VKA_SMAP_IM img
 #include "../../gfx/vk_android/vka_smap.h"
 
@@ -33,7 +33,7 @@ static void pool_ownership(void) {
     img *other = owned_image(&b, 1);
     vksm_put(&m, 1, shared); vksm_put(&m, 2, shared);
     vksm_put(&m, 3, only_mapped); vksm_put(&m, 4, other);
-    CHECK(!vksm_cache_only(&m, shared, shared->refs), "cache eviction accepted two active consumers");
+    CHECK(!vksm_cache_only(shared, shared->refs), "cache eviction accepted two active consumers");
     vksm_release_pool(&m, &a, drop_image);
     CHECK(!vksm_get(&m, 1) && !vksm_get(&m, 2) && !vksm_get(&m, 3), "finalized pool kept a serial");
     CHECK(m.live == 1 && vksm_get(&m, 4)->im == other, "another pool lost its image");
@@ -42,7 +42,7 @@ static void pool_ownership(void) {
     CHECK(destroyed == 1 && shared->refs == 1, "the queued write must survive the present's release");
     drop_image(shared);
     CHECK(destroyed == 2, "last owner must free the retired image");
-    CHECK(vksm_cache_only(&m, other, other->refs), "cache-only image could not be evicted");
+    CHECK(vksm_cache_only(other, other->refs), "cache-only image could not be evicted");
     vksm_release_image(&m, other, drop_image);
     CHECK(destroyed == 3 && !m.live, "cache eviction must drop its final reference");
     free(m.e);

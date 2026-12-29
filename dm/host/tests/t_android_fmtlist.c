@@ -45,6 +45,12 @@ int main(void) {
     CHECK(vkfl_view_usage(u, F_SAMPLED) == (XFER | SAMPLED | COLOR), "RGB9E5 view of its own image (no storage feature): storage left out");
     CHECK(vkfl_view_usage(u, F_SAMPLED | F_COLOR) == (XFER | SAMPLED | COLOR), "sRGB twin view: storage left out");
     CHECK(vkfl_view_usage(XFER | SAMPLED, F_STORAGE) == (XFER | SAMPLED), "an image without storage: no storage added");
+    // 5b8c98db: D16 depth arrays (>1 layer) disable UBWC on Turnip Adreno 7xx (740 and 750)
+    CHECK(vkfl_turnip_depth_array(VKFL_ADRENO_740, VKFL_D16, 3, VKFL_USAGE_SAMPLED | VKFL_USAGE_DEPTH), "Adreno 740 D16 array");
+    CHECK(vkfl_turnip_depth_array(VKFL_ADRENO_750, VKFL_D16, 3, VKFL_USAGE_SAMPLED | VKFL_USAGE_DEPTH), "Adreno 750 D16 array");
+    CHECK(!vkfl_turnip_depth_array(VKFL_ADRENO_750, VKFL_D16, 1, VKFL_USAGE_SAMPLED | VKFL_USAGE_DEPTH), "single-layer D16 keeps UBWC");
+    CHECK(!vkfl_turnip_depth_array(VKFL_ADRENO_750, 126, 3, VKFL_USAGE_SAMPLED | VKFL_USAGE_DEPTH), "non-D16 array keeps UBWC");
+    CHECK(!vkfl_turnip_depth_array(0x44050000u, VKFL_D16, 3, VKFL_USAGE_SAMPLED | VKFL_USAGE_DEPTH), "Adreno 8xx unaffected");
     printf("t_android_fmtlist: %s\n", fails ? "FAILED" : "ok");
     return fails != 0;
 }

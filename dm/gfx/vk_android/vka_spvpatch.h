@@ -76,3 +76,13 @@ uint32_t *vka_spv_fp16_relaxed(const uint32_t *w, size_t nw, size_t *out_nw, int
 // Lossless intra-basic-block load-sinking for vertex shaders (DM_VK_VS_SINK, vka_spvpatch.c). Moves side-effect-free Uniform (and NonWritable StorageBuffer)
 // OpLoad and feeding OpAccessChain/OpInBoundsAccessChain closer to their first use inside the same basic block. Preserves exact word count & ID bound.
 uint32_t *vka_spv_vs_sink(const uint32_t *w, size_t nw, size_t *out_nw, int *ops_moved, char *err, size_t errn);
+// Low-bit integer constant folding (vka_spvpatch.c, DM_VK_LOW_BITS): folds constant results like ((x * 48 + 40) >> 2) & 3 to constants before the driver compiles.
+uint32_t *vka_spv_lowbits(const uint32_t *w, size_t nw, size_t *out_nw, int *folds);
+// Same-size screen-linear 2D texture reads snapped to gl_FragCoord when within 1/16 texel (vka_spv_samesize.inc, DM_VK_SAME_SIZE).
+uint32_t *vka_spv_samesize(const uint32_t *w, size_t nw, size_t *out_nw, int *sites);
+// Raw global memory loads checked and read in groups of up to 8 (vka_spv_rawgroup.inc, DM_VK_RAWGROUP; mode 2 also seeds from 2 MiB chunk hints).
+uint32_t *vka_spv_rawgroup(const uint32_t *w, size_t nw, int mode, size_t *out_nw, int *groups, int *calls);
+// A task or mesh module that ends its lanes late with a test it could have made early, asked for the whole subgroup before the long part (vka_spv_early.inc, DM_VK_EARLY_OUT).
+uint32_t *vka_spv_early(const uint32_t *w, size_t nw, size_t *out_nw);
+// A mesh module whose vertices go straight to their outputs instead of through a copy in workgroup memory (vka_spv_vstore.inc, DM_VK_MEMU_VSTORE).
+uint32_t *vka_spv_vstore(const uint32_t *w, size_t nw, size_t *out_nw);

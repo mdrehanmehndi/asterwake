@@ -595,6 +595,22 @@ int main(void) {
       CHECK(vktl_kgsl_update(&kgsl, 1, GIB) && kgsl.bytes == GIB, "a successful KGSL sample becomes the source");
       CHECK(vktl_kgsl_update(&kgsl, 0, 2 * GIB) && kgsl.bytes == GIB, "an incomplete KGSL read keeps the last successful sample");
       CHECK(vktl_kgsl_update(&kgsl, 1, 0) && vktl_kgsl_update(&kgsl, 0, MIB) && kgsl.bytes == 0, "a valid zero is still a KGSL sample"); }
+    // 0167bc5d: baked-lighting/data atlas prefetch shape & 25% room cap
+    CHECK(vktl_atlas_shape(1, 0, 0, 0, 1, 1, 0) && vktl_atlas_shape(0, 1, 0, 1, 3, 1, 1) && vktl_atlas_shape(0, 0, 1, 1, 3, 1, 1), "baked lighting: BC5 2D, BC6H and BC7 arrays");
+    CHECK(!vktl_atlas_shape(0, 0, 1, 0, 1, 1, 1) && !vktl_atlas_shape(1, 0, 0, 0, 1, 9, 1) && !vktl_atlas_shape(0, 0, 0, 1, 3, 1, 1), "not a menu picture, a material with levels or another format");
+    CHECK(vktl_atlas_room(0, 0) && vktl_atlas_room(255 * MIB, GIB) && !vktl_atlas_room(256 * MIB, GIB), "atlases made ahead: a quarter of the limit");
+    // cb283451: prefix-max sweep helper
+    { const uint64_t end[] = {100, 300, 300, 500};
+      CHECK(vktl_sweep(end, 4, 0, 250) == 1 && vktl_sweep(end, 4, 1, 300) == 3 && vktl_sweep(end, 4, 3, 600) == 4, "prefix-max sweep skips ended ranges"); }
+    // Local swap-pressure eviction fix: stale 4096x4096 texture straddling saver_keep evicts down to max(ws_bytes, VKTL_FLOOR),
+    // while recent or working-set textures stay protected.
+    { uint64_t live = 1040 * MIB, saver_keep = 1000 * MIB, ws = 700 * MIB, big4k = 85 * MIB;
+      CHECK(!vktl_saver_evict_ok(live, big4k, saver_keep, ws, 4200, 3950, 300), "recent 250-frame image straddling saver_keep stays");
+      CHECK(!vktl_saver_evict_ok(live, big4k, saver_keep, ws, 4200, 3500, 300), "non-shield-stale 700-frame image straddling saver_keep stays");
+      CHECK(vktl_saver_evict_ok(live, big4k, saver_keep, ws, 4200, 300, 300), "stale 3900-frame 4096x4096 image straddling saver_keep evicts above ws floor");
+      CHECK(!vktl_saver_evict_ok(live, 400 * MIB, saver_keep, ws, 4200, 300, 300), "stale image never pushes cache below working set");
+      CHECK(vktl_saver_evict_ok(1100 * MIB, 85 * MIB, saver_keep, ws, 4200, 3800, 300), "normal eviction above saver_keep still passes at 400 frames");
+      CHECK(!vktl_saver_evict_ok(560 * MIB, 85 * MIB, 520 * MIB, 300 * MIB, 4200, 300, 300), "stale image never pushes cache below VKTL_FLOOR"); }
     if (!fails) printf("t_android_texlimit: ok\n");
     return fails != 0;
 }

@@ -6,6 +6,7 @@
 // texel buffers, viewport swizzles other than a y flip, indexed patch draws with primitive restart on
 #if defined(__ANDROID__)
 #include "vka.h"
+#include "vka_share.h"
 #include "vka_texprobe.h"
 #include "vka_tf.h"
 #include "vka_ub_defer.h"
@@ -209,7 +210,14 @@ static int statics(void) {
 
 // ---------- Descriptor sets that do not fit a push (per submission slot) ----------
 enum { NSLOT = 8, MAXPOOLS = 64 };
-static VkDescriptorPool g_dp[NSLOT][MAXPOOLS]; static int g_ndp[NSLOT], g_cur_dp[NSLOT];
+static VkDescriptorPool g_dp[NSLOT][MAXPOOLS]; static int g_ndp[NSLOT];   // pools taken by slot; released in vka_draw_slot_done (vka_share.h, 0a347c14)
+static uint64_t g_dp_freev[NSLOT * MAXPOOLS]; static vksh_list g_dp_free = {.v = g_dp_freev, .cap = NSLOT * MAXPOOLS};
+_Static_assert(sizeof(VkDescriptorPool) == sizeof(uint64_t), "vka_share.h keeps handles as 64 bits");
+void vka_draw_slot_done(unsigned slot) {
+    slot %= NSLOT;
+    for (int i = 0; i < g_ndp[slot]; i++) { vk.vkResetDescriptorPool(V.dev, g_dp[slot][i], 0); vksh_give(&g_dp_free, (uint64_t)g_dp[slot][i]); }
+    g_ndp[slot] = 0;
+}
 void vka_dyn_invalidate(void);
 static void drv_memo_reset(void);
 static void stage_writer_init(void);
@@ -231,12 +239,8 @@ void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     }
     g_vin_skip = VKA_ENV("DM_VK_VIN_SKIP", 1);
     g_vattr_clear = VKA_ENV("DM_VK_VATTR_CLEAR", 1);
-    for (int i = 0; i < g_ndp[g_slot]; i++) vk.vkResetDescriptorPool(V.dev, g_dp[g_slot][i], 0);   // the slot's last submission is done (mtl_sub_begin waited for it)
-    if (vka_cb_reset_flags() && g_ndp[g_slot] > 1 && vk.vkDestroyDescriptorPool) {   // DM_VK_CB_RELEASE (vka.h): the pools a large submission added go back to the driver
-        for (int i = 1; i < g_ndp[g_slot]; i++) vk.vkDestroyDescriptorPool(V.dev, g_dp[g_slot][i], NULL);
-        g_ndp[g_slot] = 1;
-    }
-    g_cur_dp[g_slot] = 0;
+    vka_draw_slot_done(g_slot);
+    { uint64_t p = vksh_surplus(&g_dp_free, now_ns()); if (p && vk.vkDestroyDescriptorPool) vk.vkDestroyDescriptorPool(V.dev, (VkDescriptorPool)p, NULL); }
     vka_pso_save(0);
     static int ph; VkImageView placeholder(uint8_t dim, int storage);
     if (!ph && statics()) {   // the placeholders are made here, outside any pass (their first use records a clear): for a device without null descriptors, and for sets (set_no_nulls)
@@ -245,22 +249,26 @@ void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     }
 }
 VkDescriptorSet vka_set_alloc(VkDescriptorSetLayout l) {
+    int next = 0;
     for (;;) {
-        int i = g_cur_dp[g_slot];
-        if (i == g_ndp[g_slot]) {
-            if (i == MAXPOOLS) { VRED_ONCE("descriptor pools exhausted in one submission"); return VK_NULL_HANDLE; }
-            VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8192}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192},
-                                         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
-                                         {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 256}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 256}};
-            VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1024, .poolSizeCount = sizeof ps / sizeof *ps, .pPoolSizes = ps};
-            if (vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &g_dp[g_slot][i])) { VRED_ONCE("descriptor pool not made"); return VK_NULL_HANDLE; }
-            g_ndp[g_slot]++;
+        if (!g_ndp[g_slot] || next) {
+            if (g_ndp[g_slot] == MAXPOOLS) { VRED_ONCE("descriptor pools exhausted in one submission"); return VK_NULL_HANDLE; }
+            VkDescriptorPool dp = (VkDescriptorPool)vksh_take(&g_dp_free);
+            if (!dp) {
+                VkDescriptorPoolSize ps[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8192}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192},
+                                             {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1024}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1024},
+                                             {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 256}, {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 256}};
+                VkDescriptorPoolCreateInfo pi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1024, .poolSizeCount = sizeof ps / sizeof *ps, .pPoolSizes = ps};
+                if (vk.vkCreateDescriptorPool(V.dev, &pi, NULL, &dp)) { VRED_ONCE("descriptor pool not made"); return VK_NULL_HANDLE; }
+            }
+            g_dp[g_slot][g_ndp[g_slot]++] = dp;
+            next = 0;
         }
-        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_dp[g_slot][i], .descriptorSetCount = 1, .pSetLayouts = &l};
+        VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_dp[g_slot][g_ndp[g_slot] - 1], .descriptorSetCount = 1, .pSetLayouts = &l};
         VkDescriptorSet s; VkResult r = vk.vkAllocateDescriptorSets(V.dev, &ai, &s);
         if (!r) return s;
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) { VRED_ONCE("vkAllocateDescriptorSets %d", r); return VK_NULL_HANDLE; }
-        g_cur_dp[g_slot]++;
+        next = 1;
     }
 }
 
@@ -3313,7 +3321,10 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         int ds = (R.rt_cont || !R.dread) ? depth_sampled(sh, d) : 0;
         int hd_ = R.df != VK_FORMAT_UNDEFINED, hs_ = R.sf != VK_FORMAT_UNDEFINED;
         int dw_ = !d->rast_discard && ((hd_ && d->ds.dt && d->ds.dw) || (hs_ && d->ds.st && (d->st_wmask[0] || d->st_wmask[1])));
-        if ((ds && R.rt_cont) || (dw_ && R.dread)) vka_rp_end();
+        int dread_keep = VKA_ENV("DM_VK_DREAD_KEEP", 1);   // 7564c795/7cae4e75: keep pass open across depth sample+write
+        int keep_ = dread_keep >= 2 || (dread_keep == 1 && !R.rt_cont);
+        if (ds && R.rt_cont) vka_rp_end();
+        else if (dw_ && R.dread && !keep_) vka_rp_end();
         else if (ds) R.dread = 1;
     }
     uint64_t tstats = 0;   // DM_VK_TEX_STATS: this draw's fragment shader, its inputs' level 0 scanned and logged
