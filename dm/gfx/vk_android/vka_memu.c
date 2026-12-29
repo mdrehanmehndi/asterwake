@@ -339,9 +339,11 @@ unsigned vka_memu_orders(vka_shader *s) {
     char err[256] = ""; vka_memu_sh info = {0};
     memu_describe(s, &info, err, sizeof err);
     if (info.state < 0) return 0;
-    if (info.L.task || !VKA_ENV("DM_VK_MESH_EMU_SOA", 0)) return 1;
+    if (info.L.task || (!VKA_ENV("DM_VK_MESH_EMU_SOA", 0) && !VKA_ENV("DM_OPT_MESH_SOA_FIX", 0))) return 1;
     uint32_t start, maxw, limit = V.props.limits.maxDrawIndexedIndexValue;
     arena_limits(&start, &maxw);
+    if (VKA_ENV("DM_OPT_MESH_SOA_FIX", 0))
+        return (!vka_memu_soa_fits_exact(&info.L, maxw, limit, NULL)) | (vka_memu_soa_fits_exact(&info.L, start, limit, NULL) << 1);
     return (!vka_memu_soa_fits(&info.L, maxw, limit)) | (vka_memu_soa_fits(&info.L, start, limit) << 1);
 }
 int vka_memu_arena(VkCommandBuffer cb, VkBuffer *buf, VkBuffer *ctl, uint32_t *cap) {

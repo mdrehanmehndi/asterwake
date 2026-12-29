@@ -69,6 +69,15 @@ static inline int vka_memu_soa_fits(const vka_memu_layout *L, uint32_t cap, uint
     uint64_t top = ((uint64_t)(cap / L->vw) << vka_memu_vbits(L)) + L->max_v;
     return top < 0xffffffffull && top <= (uint64_t)max_index;
 }
+// Exact upper bound for DM_OPT_MESH_SOA_FIX: a workgroup needs L->max_v * L->vw vertex words, so the highest valid vb is cap - L->max_v * L->vw.
+static inline int vka_memu_soa_fits_exact(const vka_memu_layout *L, uint32_t cap, uint32_t max_index, uint64_t *out_top) {
+    if (!L->indexed) { if (out_top) *out_top = 0; return 1; }
+    uint64_t need = (uint64_t)L->max_v * L->vw;
+    uint64_t max_vb = cap > need ? cap - need : 0;
+    uint64_t top = ((max_vb / L->vw) << vka_memu_vbits(L)) + L->max_v;
+    if (out_top) *out_top = top;
+    return cap >= need && top < 0xffffffffull && top <= (uint64_t)max_index;
+}
 // A pixel shader of per-primitive inputs (PerPrimitiveEXT, made Flat by the library build) for a vertex pipeline: the decoration, MeshShadingEXT and SPV_EXT_mesh_shader
 // dropped, every such input flat. malloc'd (*out_nw words); NULL with err empty when the module has none
 uint32_t *vka_memu_fs_flat(const uint32_t *w, size_t nw, size_t *out_nw, char *err, size_t errn);

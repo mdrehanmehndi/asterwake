@@ -432,6 +432,7 @@ typedef struct vka_img {
     int live_ix; struct vka_img *mnext; uint64_t vep;
     uint32_t smap_n;   // its entries in the serial map (vka_smap.h: vksm_del_im stops after them), under g_tmu
     uint32_t pk;       // a prune candidate's index + 1 while prune_ids_gather gathers its texture IDs
+    uint32_t zfew;     // DM_OPT_ZCLEAR_DRAW: bit per layer that had < 128 draws last time it was rendered depth-only
 } vka_img;
 // A level child shares its parent's Vulkan image, but owns only its declared run of levels.
 static inline uint32_t vka_img_mip_count(const vka_img *im) {

@@ -300,7 +300,7 @@ enum { MEMU_BEGIN, MEMU_ADD, MEMU_SETUP, MEMU_TASK, MEMU_DIST, MEMU_MESH, MEMU_E
 int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8_t *p, int idx, int bars, int cond) {
     if (phase == MEMU_BEGIN) {
         vka_memu_order_reset(&MB.o); MB.live = 0; MB.ntask = 0; MB.bars = MB.writes = 0; MB.fresh = 0; g_memu_cur = NULL;
-        MB.soa = VKA_ENV("DM_VK_MESH_EMU_SOA", 0) != 0; MB.search = VKA_ENV("DM_VK_MESH_EMU_SEARCH", 0) != 0;
+        MB.soa = VKA_ENV("DM_VK_MESH_EMU_SOA", 0) != 0 || VKA_ENV("DM_OPT_MESH_SOA_FIX", 0) != 0; MB.search = VKA_ENV("DM_VK_MESH_EMU_SEARCH", 0) != 0;
         MB.occ_on = DM_GAME_NMESH_OCCLUSION && VKA_ENV("DM_VK_MESH_OCCLUSION", 0) != 0;
         MB.occ_rt = NULL; MB.occ_clr = MB.occ_dep = MB.occ_n = MB.occ_levels = 0; MB.occ_hs = 0; MB.occ_none = (vka_span){0};
         return 1;
@@ -346,8 +346,22 @@ int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8
         }
         vka_memu_sh *mi = vka_memu_of(ms), *ti = ts ? vka_memu_of(ts) : NULL;
         if (!mi || (ts && !ti)) return 1;
-        // Component-major where the batch says so and an indexed draw's indices fit (vka_memu_soa_fits: the arena's size, the device's maxDrawIndexedIndexValue)
-        E->soa = MB.soa && vka_memu_soa_fits(&mi->L, MB.cap, V.props.limits.maxDrawIndexedIndexValue);
+        // Component-major where the batch says so and an indexed draw's indices fit (vka_memu_soa_fits / exact bound under DM_OPT_MESH_SOA_FIX)
+        if (MB.soa) {
+            if (VKA_ENV("DM_OPT_MESH_SOA_FIX", 0)) {
+                uint64_t top = 0;
+                E->soa = vka_memu_soa_fits_exact(&mi->L, MB.cap, V.props.limits.maxDrawIndexedIndexValue, &top);
+                if (!E->soa) {
+                    static _Atomic int nlog;
+                    if (atomic_fetch_add(&nlog, 1) < 8)
+                        VLOG("memu soa skip: mesh %016llx vw=%u max_v=%u vbits=%u cap=%u top=%llu max_idx=%u",
+                             (unsigned long long)ms->key, mi->L.vw, mi->L.max_v, vka_memu_vbits(&mi->L), MB.cap,
+                             (unsigned long long)top, V.props.limits.maxDrawIndexedIndexValue);
+                }
+            } else {
+                E->soa = vka_memu_soa_fits(&mi->L, MB.cap, V.props.limits.maxDrawIndexedIndexValue);
+            }
+        } else E->soa = 0;
         E->ts = ts; E->ms = ms; E->vs = vka_memu_vs_of(ms, E->soa); E->mcs = vka_memu_cs_of(ms, !vka_depth_zero(), E->soa); E->tcs = ts ? vka_memu_cs_of(ts, 0, 0) : NULL;
         if (!E->vs || !E->mcs || (ts && !E->tcs)) return 1;
         vka_shader *c5[VKA_NSTAGE] = {0};
