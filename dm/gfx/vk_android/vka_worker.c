@@ -63,9 +63,107 @@ int vka_worker_on(void) {
 #include <sched.h>
 #include <dirent.h>
 #include <errno.h>
+#include <unistd.h>
 static void aff_set(pid_t tid, unsigned mask) {
     cpu_set_t cs; CPU_ZERO(&cs); for (int c = 0; c < 32; c++) if (mask >> c & 1) CPU_SET(c, &cs);
     if (sched_setaffinity(tid, sizeof cs, &cs)) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 4) VRED("sched_setaffinity(%d, %#x): errno %d", (int)tid, mask, errno); }
+}
+// C-side thermal-clamp CPU affinity (DM_OPT_A720_AFFINITY, default 1):
+// Every ~2 s (zero per-frame sysfs overhead), read scaling_max_freq once per cpufreq cluster.
+// When the prime core (e.g. cpu7 X4) is thermally clamped below the highest-clocked A720 mid cluster,
+// pin vk-replay and vk-enc onto that shared-L3 A720 cluster. Background compile/upload/worker threads
+// are strictly pinned onto the A520 efficiency cluster (e.g. cpu0..1) so they never preempt hot threads.
+typedef struct { long max_khz; int rep, ncpu; cpu_set_t set; } aff_cluster_t;
+static long aff_read_khz(int cpu, const char *node) {
+    char p[96]; snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/%s", cpu, node);
+    FILE *f = fopen(p, "re"); long v = 0;
+    if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
+    return v;
+}
+static int aff_is_bg_worker(const char *name) {
+    return !strcmp(name, "vk-psoasync") || !strcmp(name, "vk-psopt") || !strcmp(name, "vk-prewarm") ||
+           !strcmp(name, "vk-pslib") || !strcmp(name, "vk-pcache") || !strcmp(name, "vk-fspart") ||
+           !strcmp(name, "vk-cswait") || !strcmp(name, "vk-ahead") || !strcmp(name, "vk-upload") ||
+           !strcmp(name, "vk-layer-req") || !strcmp(name, "vk-maps") || !strcmp(name, "vk-rss") ||
+           !strcmp(name, "vk-give") || !strcmp(name, "vk-keep") ||
+           !strcmp(name, "ahead-group") || !strcmp(name, "edge-hash");
+}
+static void aff_a720_tick(uint64_t now) {
+    static int init, ncl, prime_i, eff_i, last_clamped = -1, last_mid = -1;
+    static aff_cluster_t cl[8];
+    static uint64_t last_ns;
+    if (!VKA_ENV("DM_OPT_A720_AFFINITY", 1)) return;
+    if (last_ns && now - last_ns < 2000000000ull) return;
+    last_ns = now;
+    if (!init) {
+        init = 1;
+        int n = (int)sysconf(_SC_NPROCESSORS_CONF);
+        if (n > CPU_SETSIZE) n = CPU_SETSIZE;
+        for (int c = 0; c < n; c++) {
+            long khz = aff_read_khz(c, "cpuinfo_max_freq");
+            if (khz <= 0) continue;
+            int idx = -1;
+            for (int i = 0; i < ncl; i++) if (cl[i].max_khz == khz) { idx = i; break; }
+            if (idx < 0) {
+                if (ncl >= 8) continue;
+                idx = ncl++;
+                cl[idx].max_khz = khz; cl[idx].rep = c; cl[idx].ncpu = 0; CPU_ZERO(&cl[idx].set);
+            }
+            CPU_SET(c, &cl[idx].set);
+            cl[idx].ncpu++;
+        }
+        // Sort descending by max_khz (tie: larger cluster first)
+        for (int i = 0; i < ncl; i++) for (int j = i + 1; j < ncl; j++)
+            if (cl[j].max_khz > cl[i].max_khz || (cl[j].max_khz == cl[i].max_khz && cl[j].ncpu > cl[i].ncpu)) {
+                aff_cluster_t tmp = cl[i]; cl[i] = cl[j]; cl[j] = tmp;
+            }
+        prime_i = 0; eff_i = ncl > 1 ? ncl - 1 : -1;
+        if (ncl >= 2) {
+            char b[256]; size_t o = 0;
+            for (int i = 0; i < ncl && o < sizeof b; i++)
+                o += (size_t)snprintf(b + o, sizeof b - o, "%scpu%d(x%d)@%ldMHz", i ? " " : "", cl[i].rep, cl[i].ncpu, cl[i].max_khz / 1000);
+            VLOGQ(perf, "A720 affinity: %d clusters [%s]; bg->cpu%d(x%d) (DM_OPT_A720_AFFINITY=0 off)",
+                  ncl, b, cl[eff_i].rep, cl[eff_i].ncpu);
+        }
+    }
+    if (ncl < 2) return;
+    long p_smax = aff_read_khz(cl[prime_i].rep, "scaling_max_freq");
+    int best_mid = -1; long best_smax = 0;
+    for (int i = 1; i < eff_i; i++) {
+        long s = aff_read_khz(cl[i].rep, "scaling_max_freq");
+        if (s > best_smax || (s == best_smax && best_mid >= 0 && cl[i].ncpu > cl[best_mid].ncpu)) {
+            best_smax = s; best_mid = i;
+        }
+    }
+    int clamped = (best_mid >= 0 && p_smax > 0 && best_smax > 0 && p_smax < best_smax);
+    if (clamped != last_clamped || (clamped && best_mid != last_mid)) {
+        last_clamped = clamped; last_mid = best_mid;
+        if (clamped)
+            VLOGQ(perf, "A720 affinity: prime cpu%d clamped (%ld MHz < cpu%d x%d %ld MHz) -> pinning vk-replay/vk-enc to A720 cluster",
+                  cl[prime_i].rep, p_smax / 1000, cl[best_mid].rep, cl[best_mid].ncpu, best_smax / 1000);
+        else if (best_mid >= 0)
+            VLOGQ(perf, "A720 affinity: prime cpu%d recovered (%ld MHz >= %ld MHz) -> releasing hot-thread A720 pin",
+                  cl[prime_i].rep, p_smax / 1000, best_smax / 1000);
+    }
+    DIR *d = opendir("/proc/self/task"); if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        int tid = atoi(e->d_name); if (tid <= 0) continue;
+        char path[64], name[32] = "";
+        snprintf(path, sizeof path, "/proc/self/task/%d/comm", tid);
+        FILE *f = fopen(path, "re"); if (!f) continue;
+        if (!fgets(name, sizeof name, f)) name[0] = 0;
+        fclose(f);
+        name[strcspn(name, "\n")] = 0;
+        const cpu_set_t *to = NULL;
+        if (clamped && (!strcmp(name, "vk-replay") || !strcmp(name, "vk-enc"))) to = &cl[best_mid].set;
+        else if (eff_i > 0 && aff_is_bg_worker(name)) to = &cl[eff_i].set;
+        if (!to) continue;
+        cpu_set_t cur;
+        if (!sched_getaffinity(tid, sizeof cur, &cur) && CPU_EQUAL(&cur, to)) continue;
+        (void)sched_setaffinity(tid, sizeof *to, to);
+    }
+    closedir(d);
 }
 static void aff_check(void) {
     static unsigned r_was, a_was;
@@ -74,6 +172,7 @@ static void aff_check(void) {
             while (d && (e = readdir(d))) if (e->d_name[0] != '.') { aff_set((pid_t)atoi(e->d_name), a); n++; }
             if (d) closedir(d); VLOG("DM_VK_AFF_ALL=%#x: %d threads", a, n); } }
     if (r != r_was) { r_was = r; if (r) { aff_set(0, r); VLOG("DM_VK_AFF_REPLAY=%#x", r); } }
+    if (!a && !r) aff_a720_tick(wns());
 }
 // ---------- Queue dependencies (vka_qsched.h), on the worker thread ----------
 uint64_t vka_rp_sub_commit_sig(uint64_t reserved, uint64_t signal);   // vka_exec.c
