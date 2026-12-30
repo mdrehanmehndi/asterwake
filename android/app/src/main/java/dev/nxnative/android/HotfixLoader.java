@@ -1,5 +1,6 @@
 package dev.nxnative.android;
 
+import android.app.Application;
 import android.content.Context;
 import android.system.ErrnoException;
 import android.system.Os;
@@ -72,9 +73,18 @@ final class HotfixLoader {
         } catch (IOException | SecurityException ignored) {}
     }
 
-    /** Check if a previous boot crashed before Frame 30 cleared boot_in_progress.lock; blocklist its SHA-256(s). */
+    private static boolean isGameProcess() {
+        try {
+            String proc = Application.getProcessName();
+            return proc != null && proc.endsWith(":game");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /** Check if a previous :game boot crashed before Frame 30 cleared boot_in_progress.lock; blocklist its SHA-256(s). */
     static synchronized void checkRollback(Context c) {
-        if (rollbackChecked || c == null) return;
+        if (rollbackChecked || c == null || !isGameProcess()) return;
         rollbackChecked = true;
         File lock = lockFile(c);
         if (!lock.isFile()) return;
@@ -110,7 +120,7 @@ final class HotfixLoader {
     }
 
     private static void addBlocklist(Context c, String sha, String reason) {
-        if (sha == null || sha.length() != 64) return;
+        if (sha == null || sha.length() != 64 || !isGameProcess()) return;
         try {
             File dir = binDir(c);
             if (!dir.isDirectory()) dir.mkdirs();
@@ -122,7 +132,7 @@ final class HotfixLoader {
     }
 
     private static void writeLock(Context c) {
-        if (activeNativeSha == null && activeDriverSha == null) return;
+        if (!isGameProcess() || (activeNativeSha == null && activeDriverSha == null)) return;
         try {
             File dir = binDir(c);
             if (!dir.isDirectory()) dir.mkdirs();
@@ -323,7 +333,7 @@ final class HotfixLoader {
                 bootLog("Tier 3 load failed (" + t.getClass().getSimpleName() + ": " + t.getMessage() + "); falling back");
                 if (activeNativeSha != null) addBlocklist(c, activeNativeSha, "load error: " + t.getMessage());
                 activeNativeSha = null;
-                lockFile(c).delete();
+                if (isGameProcess()) lockFile(c).delete();
             }
         }
 
@@ -340,7 +350,7 @@ final class HotfixLoader {
             } catch (Throwable t) {
                 bootLog("Tier 3 previous fallback failed: " + t.getMessage());
                 activeNativeSha = null;
-                lockFile(c).delete();
+                if (isGameProcess()) lockFile(c).delete();
             }
         }
 
