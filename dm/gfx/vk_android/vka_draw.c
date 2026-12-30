@@ -200,9 +200,11 @@ static int rtd_find_or_add(const vka_img *im, int is_depth) {
     return k;
 }
 static void rtd_flush(void) {
-    if (g_rtd_np < 15) { g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1; return; }
-    g_rtd_state = 2; /* auto-disarm after 1 qualifying frame */
-    VLOG("[rtdump] === FRAME %llu: %d passes, %d unique RTs ===", (unsigned long long)g_rtd_frame, g_rtd_np, g_rtd_nrt);
+    uint32_t total_draws = 0;
+    for (int p = 0; p < g_rtd_np; p++) total_draws += g_rtd_p[p].draws;
+    if (g_rtd_np < 25 || total_draws < 100) { g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1; return; }
+    g_rtd_state = 2; /* auto-disarm after 1 qualifying 3D frame */
+    VLOG("[rtdump] === FRAME %llu: %d passes, %u draws, %d unique RTs ===", (unsigned long long)g_rtd_frame, g_rtd_np, total_draws, g_rtd_nrt);
     for (int p = 0; p < g_rtd_np; p++) {
         const rtd_pass *rp = &g_rtd_p[p];
         char buf[640]; size_t n = 0;
@@ -256,7 +258,7 @@ static inline void rtd_pass_begin(int classic, uint32_t w, uint32_t h, int nc, v
     if (!VKA_ENV("DM_OPT_RT_DUMP", 0)) return;
     uint64_t vka_frame(void);
     uint64_t f = vka_frame();
-    if (f < 900) return;
+    if (f < 1800) return;
     if (g_rtd_state == 0) { g_rtd_state = 1; g_rtd_frame = f; g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1; }
     else if (f != g_rtd_frame) { rtd_flush(); if (g_rtd_state == 2) return; g_rtd_frame = f; }
     if (g_rtd_np >= RTD_MAX_PASS) return;

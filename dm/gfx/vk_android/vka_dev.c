@@ -509,10 +509,10 @@ static int init_once(void) {
     {
         uint32_t lt = vka_mem_type(~0u, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, 0);
         if (lt != UINT32_MAX)
-            VLOGQ(dev, "lazily allocated memory: YES (type %u, flags %#x, heap %u)",
-                  lt, V.memp.memoryTypes[lt].propertyFlags, V.memp.memoryTypes[lt].heapIndex);
+            VLOG("lazily allocated memory: YES (type %u, flags %#x, heap %u)",
+                 lt, V.memp.memoryTypes[lt].propertyFlags, V.memp.memoryTypes[lt].heapIndex);
         else
-            VLOGQ(dev, "lazily allocated memory: NO");
+            VLOG("lazily allocated memory: NO");
     }
 
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
