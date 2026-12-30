@@ -506,6 +506,14 @@ static int init_once(void) {
     }
     V.upload_type = V.guest_type;
     V.local_type = vka_mem_type(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    {
+        uint32_t lt = vka_mem_type(~0u, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT, 0);
+        if (lt != UINT32_MAX)
+            VLOGQ(dev, "lazily allocated memory: YES (type %u, flags %#x, heap %u)",
+                  lt, V.memp.memoryTypes[lt].propertyFlags, V.memp.memoryTypes[lt].heapIndex);
+        else
+            VLOGQ(dev, "lazily allocated memory: NO");
+    }
 
     VkSemaphoreTypeCreateInfo st = {VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
     VkSemaphoreCreateInfo sci = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &st};

@@ -156,6 +156,154 @@ static inline void pp_note_draw(int is_mesh) {
     pp_slot *ps = &g_pp[g_pp_rec];
     if (ps->open_i >= 0) { ps->r[ps->open_i].draws++; if (is_mesh) ps->r[ps->open_i].mesh_draws++; }
 }
+/* ---- One-shot render-graph & NVN2 pool_va RT lifetime dumper (DM_OPT_RT_DUMP=1) ---- */
+enum { RTD_MAX_PASS = 128, RTD_MAX_RT = 256, RTD_MAX_ATT = 9 };
+typedef struct {
+    uint64_t serial, bytes, va_start, va_end;
+    const void *pool;
+    uint32_t w, h, layers, levels;
+    int32_t fmt;
+    uint8_t dedicated, is_depth;
+    int16_t first_write, last_write, first_read, last_read;
+} rtd_rt;
+typedef struct {
+    int16_t rt_idx;
+    uint8_t slot; /* 0..7 color, 8 depth/stencil */
+    uint8_t load_op, store_op;
+} rtd_att;
+typedef struct {
+    uint32_t w, h, draws;
+    uint8_t classic, natt;
+    rtd_att att[RTD_MAX_ATT];
+} rtd_pass;
+static int g_rtd_state; /* 0 idle/check env, 1 recording, 2 done (zero cost) */
+static int g_rtd_open = -1;
+static uint64_t g_rtd_frame;
+static int g_rtd_np, g_rtd_nrt;
+static rtd_pass g_rtd_p[RTD_MAX_PASS];
+static rtd_rt g_rtd_rt[RTD_MAX_RT];
+
+static int rtd_find_or_add(const vka_img *im, int is_depth) {
+    if (!im) return -1;
+    uint64_t ser = im->serial;
+    for (int i = 0; i < g_rtd_nrt; i++) if (g_rtd_rt[i].serial == ser) return i;
+    if (g_rtd_nrt >= RTD_MAX_RT) return -1;
+    int k = g_rtd_nrt++;
+    uint64_t va0 = (uint64_t)(uintptr_t)im->mem;
+    uint64_t sz = im->L.size ? im->L.size : im->bytes;
+    g_rtd_rt[k] = (rtd_rt){
+        .serial = ser, .bytes = im->bytes, .va_start = va0, .va_end = va0 + sz,
+        .pool = im->pool, .w = im->w, .h = im->h, .layers = im->layers, .levels = im->levels,
+        .fmt = (int32_t)im->f.vk, .dedicated = im->m.blk == NULL, .is_depth = (uint8_t)is_depth,
+        .first_write = -1, .last_write = -1, .first_read = -1, .last_read = -1,
+    };
+    return k;
+}
+static void rtd_flush(void) {
+    if (g_rtd_np < 15) { g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1; return; }
+    g_rtd_state = 2; /* auto-disarm after 1 qualifying frame */
+    VLOG("[rtdump] === FRAME %llu: %d passes, %d unique RTs ===", (unsigned long long)g_rtd_frame, g_rtd_np, g_rtd_nrt);
+    for (int p = 0; p < g_rtd_np; p++) {
+        const rtd_pass *rp = &g_rtd_p[p];
+        char buf[640]; size_t n = 0;
+        n += (size_t)snprintf(buf + n, sizeof buf - n, "[rtdump] p%02d %s %ux%u draws=%u", p, rp->classic ? "classic" : "dyn", rp->w, rp->h, rp->draws);
+        for (int a = 0; a < rp->natt && n < sizeof buf; a++) {
+            const rtd_att *at = &rp->att[a];
+            if (at->rt_idx < 0) continue;
+            const rtd_rt *r = &g_rtd_rt[at->rt_idx];
+            n += (size_t)snprintf(buf + n, sizeof buf - n, " %c%u=s%llu(f%d,%.1fM,%s,l%u/s%u,p=%#llx[%#llx..%#llx])",
+                                  at->slot == 8 ? 'd' : 'c', at->slot == 8 ? 0 : at->slot,
+                                  (unsigned long long)r->serial, r->fmt, r->bytes / 1048576.0,
+                                  r->dedicated ? "ded" : "slab", at->load_op, at->store_op,
+                                  (unsigned long long)(uintptr_t)r->pool,
+                                  (unsigned long long)r->va_start, (unsigned long long)r->va_end);
+        }
+        VLOG("%s", buf);
+    }
+    uint64_t total_b = 0, ded_b = 0, slab_b = 0, trans_b = 0, ov_b = 0;
+    int ded_n = 0, slab_n = 0, trans_n = 0, ov_pairs = 0;
+    for (int i = 0; i < g_rtd_nrt; i++) {
+        const rtd_rt *r = &g_rtd_rt[i];
+        total_b += r->bytes;
+        if (r->dedicated) { ded_n++; ded_b += r->bytes; } else { slab_n++; slab_b += r->bytes; }
+        int transient = r->first_write >= 0 && r->last_read >= r->first_write && (r->last_read - r->first_write <= 1);
+        if (transient) { trans_n++; trans_b += r->bytes; }
+        if (r->first_read >= 0) {
+            VLOG("[rtdump] life s%llu %ux%u f%d %.1fM %s write=p%d..p%d read=p%d..p%d%s",
+                 (unsigned long long)r->serial, r->w, r->h, r->fmt, r->bytes / 1048576.0, r->dedicated ? "ded" : "slab",
+                 r->first_write, r->last_write, r->first_read, r->last_read, transient ? " [TRANSIENT-TILE-CAND]" : "");
+        }
+        for (int j = i + 1; j < g_rtd_nrt; j++) {
+            const rtd_rt *q = &g_rtd_rt[j];
+            if (r->pool && r->pool == q->pool && r->va_start < q->va_end && q->va_start < r->va_end) {
+                uint64_t lo = r->va_start > q->va_start ? r->va_start : q->va_start;
+                uint64_t hi = r->va_end < q->va_end ? r->va_end : q->va_end;
+                ov_pairs++; ov_b += (hi - lo);
+                if (ov_pairs <= 24)
+                    VLOG("[rtdump] overlap s%llu(%ux%u,%.1fM,%s) <-> s%llu(%ux%u,%.1fM,%s) pool=%#llx ov=%.1fM",
+                         (unsigned long long)r->serial, r->w, r->h, r->bytes / 1048576.0, r->dedicated ? "ded" : "slab",
+                         (unsigned long long)q->serial, q->w, q->h, q->bytes / 1048576.0, q->dedicated ? "ded" : "slab",
+                         (unsigned long long)(uintptr_t)r->pool, (hi - lo) / 1048576.0);
+            }
+        }
+    }
+    VLOG("[rtdump] SUMMARY: unique=%d (%.1f MiB: %d ded %.1f MiB, %d slab %.1f MiB), overlaps=%d pairs (%.1f MiB), transient_tile_cands=%d (%.1f MiB)",
+         g_rtd_nrt, total_b / 1048576.0, ded_n, ded_b / 1048576.0, slab_n, slab_b / 1048576.0,
+         ov_pairs, ov_b / 1048576.0, trans_n, trans_b / 1048576.0);
+}
+static inline void rtd_pass_begin(int classic, uint32_t w, uint32_t h, int nc, vka_img *const *im, const VkRenderingAttachmentInfo *ca, const VkRenderingAttachmentInfo *dp) {
+    if (__builtin_expect(g_rtd_state == 2, 1)) return;
+    if (!VKA_ENV("DM_OPT_RT_DUMP", 0)) return;
+    uint64_t vka_frame(void);
+    uint64_t f = vka_frame();
+    if (f < 900) return;
+    if (g_rtd_state == 0) { g_rtd_state = 1; g_rtd_frame = f; g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1; }
+    else if (f != g_rtd_frame) { rtd_flush(); if (g_rtd_state == 2) return; g_rtd_frame = f; }
+    if (g_rtd_np >= RTD_MAX_PASS) return;
+    int p = g_rtd_np++;
+    rtd_pass *rp = &g_rtd_p[p];
+    memset(rp, 0, sizeof *rp);
+    rp->w = w; rp->h = h; rp->classic = (uint8_t)classic;
+    for (int i = 0; i < nc && i < 8 && rp->natt < RTD_MAX_ATT; i++) {
+        if (!ca[i].imageView || !im[i]) continue;
+        int idx = rtd_find_or_add(im[i], 0);
+        if (idx >= 0) {
+            if (g_rtd_rt[idx].first_write < 0) g_rtd_rt[idx].first_write = (int16_t)p;
+            g_rtd_rt[idx].last_write = (int16_t)p;
+            rp->att[rp->natt++] = (rtd_att){(int16_t)idx, (uint8_t)i, (uint8_t)ca[i].loadOp, (uint8_t)ca[i].storeOp};
+        }
+    }
+    if (dp && im[8] && rp->natt < RTD_MAX_ATT) {
+        int idx = rtd_find_or_add(im[8], 1);
+        if (idx >= 0) {
+            if (g_rtd_rt[idx].first_write < 0) g_rtd_rt[idx].first_write = (int16_t)p;
+            g_rtd_rt[idx].last_write = (int16_t)p;
+            rp->att[rp->natt++] = (rtd_att){(int16_t)idx, 8, (uint8_t)dp->loadOp, (uint8_t)dp->storeOp};
+        }
+    }
+    g_rtd_open = p;
+}
+static inline void rtd_note_sampled_id(int id) {
+    if (__builtin_expect(g_rtd_open < 0, 1)) return;
+    vka_img *im = vka_tex_id_img(id, g_cb);
+    if (!im) return;
+    uint64_t ser = im->serial;
+    for (int i = 0; i < g_rtd_nrt; i++) {
+        if (g_rtd_rt[i].serial == ser) {
+            if (g_rtd_rt[i].first_read < 0) g_rtd_rt[i].first_read = (int16_t)g_rtd_open;
+            g_rtd_rt[i].last_read = (int16_t)g_rtd_open;
+            break;
+        }
+    }
+}
+static inline void rtd_note_draw(void) {
+    if (__builtin_expect(g_rtd_open < 0, 1)) return;
+    g_rtd_p[g_rtd_open].draws++;
+}
+static inline void rtd_pass_end(void) {
+    if (__builtin_expect(g_rtd_open < 0, 1)) return;
+    g_rtd_open = -1;
+}
 static int g_inst_on;   // DM_VK_INSTANCE (the instanced runs below)
 // The instanced runs' per-instance table is vertex input location INST_LOC at binding INST_BIND (below): valid only on a device whose maxVertexInputAttributes and
 // maxVertexInputBindings are above them (Vulkan guarantees 16; Turnip and Qualcomm's driver report 32). Past a limit the driver's behaviour is undefined: DM_VK_INSTANCE
@@ -718,6 +866,7 @@ void vka_rp_end(void) {
     g_zlog_pass = 0;
     vka_oq_pass_end();   // an occlusion query active in the pass ends inside it
     if (R.classic) vk.vkCmdEndRenderPass(g_cb); else vk.vkCmdEndRendering(g_cb);
+    rtd_pass_end();
     pp_end(g_cb);
     vka_barrier_narrow(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
                        VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -1024,6 +1173,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         last = cur; lastw = w;
     }
     if (!R.classic) vk.vkCmdBeginRendering(g_cb, &ri);
+    rtd_pass_begin(R.classic, aw, ah, n, s_im, ca, dp ? dp : sp);
     R.on = 1; vka_n_rp++; if (g_dyn_filter == 2) vka_dyn_invalidate();   // DM_VK_DYN_FILTER=2: the dynamic state set again at each pass (bisect)
     g_zdir = 0;
     if (dp) { g_zs.npb++; if (dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) g_zs.nlc++; for (int k = 0; k < nlate; k++) if (late[k]->asp & VK_IMAGE_ASPECT_DEPTH_BIT) g_zs.ncl++; }
@@ -1777,7 +1927,10 @@ static writes_t g_w;
 // One per writable image descriptor at most (the same bound as g_w). A dry check, registration or skipped command alone cannot restore a pruned target.
 static vka_img *g_outputs[512]; static unsigned g_noutputs;
 static VkImageView binding_view(int id, uint8_t dim, int view, VkImageLayout *layout) {
-    if (!wbf_view_writes(view)) return vka_tex_id_view_rec(id, g_cb, dim, view, layout);
+    if (!wbf_view_writes(view)) {
+        if (__builtin_expect(g_rtd_open >= 0, 0)) rtd_note_sampled_id(id);
+        return vka_tex_id_view_rec(id, g_cb, dim, view, layout);
+    }
     *layout = VK_IMAGE_LAYOUT_GENERAL;
     vka_img *im = NULL;
     VkImageView v = vka_tex_output_view(id, g_cb, dim, &im);
@@ -3990,6 +4143,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     }
     g_draws++;
     if (g_pp_rec >= 0 && emitted) pp_note_draw(mesh || memu_e);
+    if (__builtin_expect(g_rtd_open >= 0 && emitted, 0)) rtd_note_draw();
     if (capture && vka_tf_written()) capture = -capture;
     if (icand && !istart && !RUN.open) { if (inst_snap(&g_ia, p, i_ib, i_io, i_it, di, d)) g_ia.mark = vka_enc_total(); } else g_ia.valid = 0;   // a run may start from this draw
     PT(8);

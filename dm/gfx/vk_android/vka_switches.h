@@ -32,6 +32,7 @@
     X(DM_OPT_MESH_PAIR,          1, live, shader, "", 0, "0: disable Alpine mesh wave64 identity-atomic pairing and half-wave broadcast rewrite") \
     X(DM_OPT_MESH_SOA_FIX,       0, live, shader, "", 0, "1: enable component-major mesh vertex order with exact arena-fit bound and rejection logging") \
     X(DM_OPT_PASS_PROF,          0, live, perf, "", 0, "1: bracket render passes and compute batches every 60 frames with non-blocking vkCmdWriteTimestamp2 and log top-10 GPU ms passes") \
+    X(DM_OPT_RT_DUMP,            0, live, perf, "", 0, "1: one-shot render-graph & pool_va RT lifetime dump on the first frame after frame 900 with >=15 render passes") \
     X(DM_OPT_PREPARE_GUARD,      1, live, pso, "", 0, "0: disable Alpine 180s prepare stall guard and 600s single-thread cap") \
     X(DM_OPT_SHADER_GC_30S,      1, live, shader, "", 0, "0: disable Swap2-Native mallopt purge after >=64 dropped shader modules") \
     X(DM_OPT_SUBMIT_COALESCE,    0, live, sync, "", 0, "1: coalesce consecutive NVN command submissions with no intervening fence/sync/readback/present and raise default chunk cap") \
