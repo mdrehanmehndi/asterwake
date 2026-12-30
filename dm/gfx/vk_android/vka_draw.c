@@ -156,8 +156,9 @@ static inline void pp_note_draw(int is_mesh) {
     pp_slot *ps = &g_pp[g_pp_rec];
     if (ps->open_i >= 0) { ps->r[ps->open_i].draws++; if (is_mesh) ps->r[ps->open_i].mesh_draws++; }
 }
-/* ---- One-shot render-graph & NVN2 pool_va RT lifetime dumper (DM_OPT_RT_DUMP=1) ---- */
-enum { RTD_MAX_PASS = 128, RTD_MAX_RT = 256, RTD_MAX_ATT = 9 };
+#include <unistd.h>
+/* ---- File-armed one-shot 3D render-graph & NVN2 pool_va RT lifetime dumper (DM_OPT_RT_DUMP=1) ---- */
+enum { RTD_MAX_PASS = 128, RTD_MAX_RT = 256, RTD_MAX_ATT = 9, RTD_MAX_READ = 16 };
 typedef struct {
     uint64_t serial, bytes, va_start, va_end;
     const void *pool;
@@ -173,16 +174,40 @@ typedef struct {
 } rtd_att;
 typedef struct {
     uint32_t w, h, draws;
-    uint8_t classic, natt;
+    uint8_t classic, natt, nread, has_depth;
     rtd_att att[RTD_MAX_ATT];
+    int16_t reads[RTD_MAX_READ];
 } rtd_pass;
-static int g_rtd_state; /* 0 idle/check env, 1 recording, 2 done (zero cost) */
+static int g_rtd_state; /* 0 idle/wait arm file, 1 recording, 2 done (zero cost) */
 static int g_rtd_open = -1;
-static uint64_t g_rtd_frame;
+static uint64_t g_rtd_frame, g_rtd_last_poll;
+static char g_rtd_arm_path[512];
 static int g_rtd_np, g_rtd_nrt;
 static rtd_pass g_rtd_p[RTD_MAX_PASS];
 static rtd_rt g_rtd_rt[RTD_MAX_RT];
 
+static int rtd_check_arm(uint64_t f) {
+    if (f < g_rtd_last_poll + 15 && g_rtd_last_poll) return 0;
+    g_rtd_last_poll = f;
+    if (!g_rtd_arm_path[0]) {
+        const char *env = getenv("DM_OPT_RT_DUMP_ARM");
+        if (env && *env) snprintf(g_rtd_arm_path, sizeof g_rtd_arm_path, "%s", env);
+        else {
+            const char *lk = getenv("DM_HOTFIX_LOCK");
+            if (lk && *lk) {
+                const char *sl = strrchr(lk, '/');
+                if (sl) {
+                    /* files/hotfix_bin/boot_in_progress.lock -> files/rtdump.arm */
+                    size_t dn = (size_t)(sl - lk);
+                    if (dn >= 11 && !strncmp(lk + dn - 11, "/hotfix_bin", 11)) dn -= 11;
+                    snprintf(g_rtd_arm_path, sizeof g_rtd_arm_path, "%.*s/rtdump.arm", (int)dn, lk);
+                }
+            }
+        }
+        if (!g_rtd_arm_path[0]) snprintf(g_rtd_arm_path, sizeof g_rtd_arm_path, "/data/data/dev.asterwake.android.opt/files/rtdump.arm");
+    }
+    return access(g_rtd_arm_path, F_OK) == 0;
+}
 static int rtd_find_or_add(const vka_img *im, int is_depth) {
     if (!im) return -1;
     uint64_t ser = im->serial;
@@ -200,25 +225,37 @@ static int rtd_find_or_add(const vka_img *im, int is_depth) {
     return k;
 }
 static void rtd_flush(void) {
-    uint32_t total_draws = 0;
-    for (int p = 0; p < g_rtd_np; p++) total_draws += g_rtd_p[p].draws;
-    if (g_rtd_np < 25 || total_draws < 100) { g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1; return; }
-    g_rtd_state = 2; /* auto-disarm after 1 qualifying 3D frame */
-    VLOG("[rtdump] === FRAME %llu: %d passes, %u draws, %d unique RTs ===", (unsigned long long)g_rtd_frame, g_rtd_np, total_draws, g_rtd_nrt);
+    uint32_t max_depth_draws = 0, total_draws = 0;
+    for (int p = 0; p < g_rtd_np; p++) {
+        total_draws += g_rtd_p[p].draws;
+        if (g_rtd_p[p].has_depth && g_rtd_p[p].draws > max_depth_draws) max_depth_draws = g_rtd_p[p].draws;
+    }
+    if (g_rtd_np < 15 || max_depth_draws < 40) { g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1; return; }
+    g_rtd_state = 2; /* auto-disarm after 1 qualifying steady-state 3D frame */
+    if (g_rtd_arm_path[0]) unlink(g_rtd_arm_path);
+    VLOG("[rtdump] === FRAME %llu: %d passes, %u draws (max_depth_draws=%u), %d unique RTs ===",
+         (unsigned long long)g_rtd_frame, g_rtd_np, total_draws, max_depth_draws, g_rtd_nrt);
     for (int p = 0; p < g_rtd_np; p++) {
         const rtd_pass *rp = &g_rtd_p[p];
-        char buf[640]; size_t n = 0;
-        n += (size_t)snprintf(buf + n, sizeof buf - n, "[rtdump] p%02d %s %ux%u draws=%u", p, rp->classic ? "classic" : "dyn", rp->w, rp->h, rp->draws);
+        char buf[896]; size_t n = 0;
+        n += (size_t)snprintf(buf + n, sizeof buf - n, "[rtdump] p%02d %s %ux%u draws=%u%s",
+                              p, rp->classic ? "classic" : "dyn", rp->w, rp->h, rp->draws, rp->has_depth ? " [D]" : "");
         for (int a = 0; a < rp->natt && n < sizeof buf; a++) {
             const rtd_att *at = &rp->att[a];
             if (at->rt_idx < 0) continue;
             const rtd_rt *r = &g_rtd_rt[at->rt_idx];
-            n += (size_t)snprintf(buf + n, sizeof buf - n, " %c%u=s%llu(f%d,%.1fM,%s,l%u/s%u,p=%#llx[%#llx..%#llx])",
+            n += (size_t)snprintf(buf + n, sizeof buf - n, " %c%u=s%llu(f%d,%uxL%uM%u,%.1fM,%s,l%u/s%u,p=%#llx[%#llx..%#llx])",
                                   at->slot == 8 ? 'd' : 'c', at->slot == 8 ? 0 : at->slot,
-                                  (unsigned long long)r->serial, r->fmt, r->bytes / 1048576.0,
+                                  (unsigned long long)r->serial, r->fmt, r->w, r->layers, r->levels, r->bytes / 1048576.0,
                                   r->dedicated ? "ded" : "slab", at->load_op, at->store_op,
                                   (unsigned long long)(uintptr_t)r->pool,
                                   (unsigned long long)r->va_start, (unsigned long long)r->va_end);
+        }
+        if (rp->nread && n < sizeof buf) {
+            n += (size_t)snprintf(buf + n, sizeof buf - n, " reads=[");
+            for (int i = 0; i < rp->nread && n < sizeof buf; i++)
+                n += (size_t)snprintf(buf + n, sizeof buf - n, "%ss%llu", i ? "," : "", (unsigned long long)g_rtd_rt[rp->reads[i]].serial);
+            if (n < sizeof buf) snprintf(buf + n, sizeof buf - n, "]");
         }
         VLOG("%s", buf);
     }
@@ -228,11 +265,11 @@ static void rtd_flush(void) {
         const rtd_rt *r = &g_rtd_rt[i];
         total_b += r->bytes;
         if (r->dedicated) { ded_n++; ded_b += r->bytes; } else { slab_n++; slab_b += r->bytes; }
-        int transient = r->first_write >= 0 && r->last_read >= r->first_write && (r->last_read - r->first_write <= 1);
+        int transient = r->first_write >= 0 && r->last_read >= r->first_write && (r->last_read - r->first_write <= 2);
         if (transient) { trans_n++; trans_b += r->bytes; }
         if (r->first_read >= 0) {
-            VLOG("[rtdump] life s%llu %ux%u f%d %.1fM %s write=p%d..p%d read=p%d..p%d%s",
-                 (unsigned long long)r->serial, r->w, r->h, r->fmt, r->bytes / 1048576.0, r->dedicated ? "ded" : "slab",
+            VLOG("[rtdump] life s%llu %ux%u L%uM%u f%d %.1fM %s write=p%d..p%d read=p%d..p%d%s",
+                 (unsigned long long)r->serial, r->w, r->h, r->layers, r->levels, r->fmt, r->bytes / 1048576.0, r->dedicated ? "ded" : "slab",
                  r->first_write, r->last_write, r->first_read, r->last_read, transient ? " [TRANSIENT-TILE-CAND]" : "");
         }
         for (int j = i + 1; j < g_rtd_nrt; j++) {
@@ -258,14 +295,19 @@ static inline void rtd_pass_begin(int classic, uint32_t w, uint32_t h, int nc, v
     if (!VKA_ENV("DM_OPT_RT_DUMP", 0)) return;
     uint64_t vka_frame(void);
     uint64_t f = vka_frame();
-    if (f < 1800) return;
-    if (g_rtd_state == 0) { g_rtd_state = 1; g_rtd_frame = f; g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1; }
-    else if (f != g_rtd_frame) { rtd_flush(); if (g_rtd_state == 2) return; g_rtd_frame = f; }
+    if (g_rtd_state == 0) {
+        if (!rtd_check_arm(f)) return;
+        g_rtd_state = 1; g_rtd_frame = f; g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1;
+    } else if (f != g_rtd_frame) {
+        rtd_flush();
+        if (g_rtd_state == 2) return;
+        g_rtd_frame = f;
+    }
     if (g_rtd_np >= RTD_MAX_PASS) return;
     int p = g_rtd_np++;
     rtd_pass *rp = &g_rtd_p[p];
     memset(rp, 0, sizeof *rp);
-    rp->w = w; rp->h = h; rp->classic = (uint8_t)classic;
+    rp->w = w; rp->h = h; rp->classic = (uint8_t)classic; rp->has_depth = dp && im[8] ? 1 : 0;
     for (int i = 0; i < nc && i < 8 && rp->natt < RTD_MAX_ATT; i++) {
         if (!ca[i].imageView || !im[i]) continue;
         int idx = rtd_find_or_add(im[i], 0);
@@ -294,6 +336,10 @@ static inline void rtd_note_sampled_id(int id) {
         if (g_rtd_rt[i].serial == ser) {
             if (g_rtd_rt[i].first_read < 0) g_rtd_rt[i].first_read = (int16_t)g_rtd_open;
             g_rtd_rt[i].last_read = (int16_t)g_rtd_open;
+            rtd_pass *rp = &g_rtd_p[g_rtd_open];
+            int dup = 0;
+            for (int r = 0; r < rp->nread; r++) if (rp->reads[r] == i) { dup = 1; break; }
+            if (!dup && rp->nread < RTD_MAX_READ) rp->reads[rp->nread++] = (int16_t)i;
             break;
         }
     }
