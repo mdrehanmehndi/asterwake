@@ -181,13 +181,32 @@ typedef struct {
 } rtd_pass;
 static const char *g_rp_end_why = "other";
 static inline void rtd_set_why(const char *w) { g_rp_end_why = w; }
-static int g_rtd_state; /* 0 idle/wait arm file, 1 recording, 2 done (zero cost) */
+static int g_rtd_state; /* 0 idle/wait arm file, 1 recording, 2 awaiting TS, 3 done (zero cost) */
 static int g_rtd_open = -1;
-static uint64_t g_rtd_frame, g_rtd_last_poll;
+static uint64_t g_rtd_frame, g_rtd_last_poll, g_rtd_done_fence;
 static char g_rtd_arm_path[512];
 static int g_rtd_np, g_rtd_nrt;
 static rtd_pass g_rtd_p[RTD_MAX_PASS];
 static rtd_rt g_rtd_rt[RTD_MAX_RT];
+static VkQueryPool g_rtd_qp;
+static PFN_vkGetQueryPoolResults g_rtd_qget;
+static double g_rtd_tick_ns;
+static int g_rtd_qp_ok = -1;
+static uint8_t g_rtd_ts_written[RTD_MAX_PASS];
+
+static int rtd_qp_init(void) {
+    if (g_rtd_qp_ok >= 0) return g_rtd_qp_ok;
+    g_rtd_qp_ok = 0;
+    if (!V.dev || !V.props.limits.timestampComputeAndGraphics || V.props.limits.timestampPeriod <= 0.0f) return 0;
+    PFN_vkCreateQueryPool qcreate = (PFN_vkCreateQueryPool)vk.vkGetDeviceProcAddr(V.dev, "vkCreateQueryPool");
+    g_rtd_qget = (PFN_vkGetQueryPoolResults)vk.vkGetDeviceProcAddr(V.dev, "vkGetQueryPoolResults");
+    if (!qcreate || !g_rtd_qget || !vk.vkCmdResetQueryPool || !vk.vkCmdWriteTimestamp) return 0;
+    VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = RTD_MAX_PASS * 2};
+    if (qcreate(V.dev, &ci, NULL, &g_rtd_qp)) { g_rtd_qp = VK_NULL_HANDLE; return 0; }
+    g_rtd_tick_ns = (double)V.props.limits.timestampPeriod;
+    g_rtd_qp_ok = 1;
+    return 1;
+}
 
 static int rtd_check_arm(uint64_t f) {
     if (f < g_rtd_last_poll + 15 && g_rtd_last_poll) return 0;
@@ -227,22 +246,26 @@ static int rtd_find_or_add(const vka_img *im, int is_depth) {
     };
     return k;
 }
-static void rtd_flush(void) {
+static void rtd_print_all(const uint64_t *ts, int has_ts) {
     uint32_t max_depth_draws = 0, total_draws = 0;
     for (int p = 0; p < g_rtd_np; p++) {
         total_draws += g_rtd_p[p].draws;
         if (g_rtd_p[p].has_depth && g_rtd_p[p].draws > max_depth_draws) max_depth_draws = g_rtd_p[p].draws;
     }
-    if (g_rtd_np < 15 || max_depth_draws < 40) { g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1; return; }
-    g_rtd_state = 2; /* auto-disarm after 1 qualifying steady-state 3D frame */
-    if (g_rtd_arm_path[0]) unlink(g_rtd_arm_path);
-    VLOG("[rtdump] === FRAME %llu: %d passes, %u draws (max_depth_draws=%u), %d unique RTs ===",
-         (unsigned long long)g_rtd_frame, g_rtd_np, total_draws, max_depth_draws, g_rtd_nrt);
+    VLOG("[rtdump] === FRAME %llu: %d passes, %u draws (max_depth_draws=%u), %d unique RTs (ts=%s) ===",
+         (unsigned long long)g_rtd_frame, g_rtd_np, total_draws, max_depth_draws, g_rtd_nrt, has_ts ? "ON" : "OFF");
+    double pms[RTD_MAX_PASS];
+    double sum_ms = 0.0;
     for (int p = 0; p < g_rtd_np; p++) {
         const rtd_pass *rp = &g_rtd_p[p];
-        char buf[896]; size_t n = 0;
-        n += (size_t)snprintf(buf + n, sizeof buf - n, "[rtdump] p%02d %s %ux%u draws=%u%s",
-                              p, rp->classic ? "classic" : "dyn", rp->w, rp->h, rp->draws, rp->has_depth ? " [D]" : "");
+        double ms = 0.0;
+        if (has_ts && g_rtd_ts_written[p] == 3 && ts[p * 2 + 1] >= ts[p * 2]) {
+            ms = (double)(ts[p * 2 + 1] - ts[p * 2]) * g_rtd_tick_ns / 1e6;
+        }
+        pms[p] = ms; sum_ms += ms;
+        char buf[960]; size_t n = 0;
+        n += (size_t)snprintf(buf + n, sizeof buf - n, "[rtdump] p%02d gpu=%.2fms %s %ux%u draws=%u%s",
+                              p, ms, rp->classic ? "classic" : "dyn", rp->w, rp->h, rp->draws, rp->has_depth ? " [D]" : "");
         for (int a = 0; a < rp->natt && n < sizeof buf; a++) {
             const rtd_att *at = &rp->att[a];
             if (at->rt_idx < 0) continue;
@@ -264,20 +287,39 @@ static void rtd_flush(void) {
             snprintf(buf + n, sizeof buf - n, " end=%s", rp->end_why);
         VLOG("%s", buf);
     }
+    if (has_ts) {
+        int order[RTD_MAX_PASS];
+        for (int i = 0; i < g_rtd_np; i++) order[i] = i;
+        for (int i = 0; i < g_rtd_np; i++)
+            for (int j = i + 1; j < g_rtd_np; j++)
+                if (pms[order[j]] > pms[order[i]]) { int tmp = order[i]; order[i] = order[j]; order[j] = tmp; }
+        VLOG("[rtdump] TOP 15 GPU PASSES (sum=%.2f ms, frame %llu):", sum_ms, (unsigned long long)g_rtd_frame);
+        int topn = g_rtd_np < 15 ? g_rtd_np : 15;
+        for (int r = 0; r < topn; r++) {
+            int p = order[r];
+            const rtd_pass *rp = &g_rtd_p[p];
+            int32_t fmt = rp->natt && rp->att[0].rt_idx >= 0 ? g_rtd_rt[rp->att[0].rt_idx].fmt : 0;
+            uint32_t lyr = rp->natt && rp->att[0].rt_idx >= 0 ? g_rtd_rt[rp->att[0].rt_idx].layers : 1;
+            double pct = sum_ms > 0.001 ? 100.0 * pms[p] / sum_ms : 0.0;
+            VLOG("[rtdump]   #%02d p%02d  %.2f ms (%4.1f%%)  %ux%u L%u f%d%s  draws=%u  end=%s",
+                 r + 1, p, pms[p], pct, rp->w, rp->h, lyr, fmt, rp->has_depth ? " [D]" : "",
+                 rp->draws, rp->end_why ? rp->end_why : "other");
+        }
+    }
     if (VKA_ENV("DM_OPT_RP_SPLIT_LOG", 0)) {
-        const char *keys[12]; int cnts[12]; int nk = 0;
+        const char *keys[16]; int cnts[16]; int nk = 0;
         for (int p = 0; p < g_rtd_np; p++) {
             const char *w = g_rtd_p[p].end_why ? g_rtd_p[p].end_why : "other";
             int k = 0; while (k < nk && strcmp(keys[k], w)) k++;
-            if (k == nk && nk < 12) { keys[nk] = w; cnts[nk] = 0; nk++; }
+            if (k == nk && nk < 16) { keys[nk] = w; cnts[nk] = 0; nk++; }
             if (k < nk) cnts[k]++;
         }
-        char sb[384]; size_t sn = (size_t)snprintf(sb, sizeof sb, "[rpsplit] SUMMARY (frame %llu, %d passes):", (unsigned long long)g_rtd_frame, g_rtd_np);
+        char sb[448]; size_t sn = (size_t)snprintf(sb, sizeof sb, "[rpsplit] SUMMARY (frame %llu, %d passes):", (unsigned long long)g_rtd_frame, g_rtd_np);
         for (int k = 0; k < nk && sn < sizeof sb; k++)
             sn += (size_t)snprintf(sb + sn, sizeof sb - sn, " %s=%d", keys[k], cnts[k]);
         VLOG("%s", sb);
         if (VKA_ENV("DM_OPT_RP_MERGE", 0)) {
-            static int told; if (!told++) VLOG("[rpmerge] DM_OPT_RP_MERGE=1 active (zero unsafe barrier drops; awaiting live [rpsplit] proof)");
+            static int told; if (!told++) VLOG("[rpmerge] DM_OPT_RP_MERGE=1 active (rt_change-before-bar_hazard fix)");
         }
     }
     uint64_t total_b = 0, ded_b = 0, slab_b = 0, trans_b = 0, ov_b = 0;
@@ -311,17 +353,78 @@ static void rtd_flush(void) {
          g_rtd_nrt, total_b / 1048576.0, ded_n, ded_b / 1048576.0, slab_n, slab_b / 1048576.0,
          ov_pairs, ov_b / 1048576.0, trans_n, trans_b / 1048576.0);
 }
-static inline void rtd_pass_begin(int classic, uint32_t w, uint32_t h, int nc, vka_img *const *im, const VkRenderingAttachmentInfo *ca, const VkRenderingAttachmentInfo *dp) {
-    if (__builtin_expect(g_rtd_state == 2, 1)) return;
+static void rtd_flush(void) {
+    uint32_t max_depth_draws = 0;
+    for (int p = 0; p < g_rtd_np; p++) {
+        if (g_rtd_p[p].has_depth && g_rtd_p[p].draws > max_depth_draws) max_depth_draws = g_rtd_p[p].draws;
+    }
+    if (g_rtd_np < 15 || max_depth_draws < 40) {
+        g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1;
+        memset(g_rtd_ts_written, 0, sizeof g_rtd_ts_written);
+        return;
+    }
+    if (g_rtd_arm_path[0]) unlink(g_rtd_arm_path);
+    if (g_rtd_qp_ok == 1 && g_rtd_qp) {
+        g_rtd_done_fence = vka_fence_last();
+        g_rtd_state = 2; /* harvest timestamps non-blocking once GPU completes */
+    } else {
+        rtd_print_all(NULL, 0);
+        g_rtd_state = 3;
+    }
+}
+static inline void rtd_try_harvest(uint64_t f) {
+    if (g_rtd_state != 2) return;
+    if (f < g_rtd_frame + 2) return;
+    uint64_t ts[RTD_MAX_PASS * 2];
+    memset(ts, 0, sizeof ts);
+    VkResult r = g_rtd_qget(V.dev, g_rtd_qp, 0, (uint32_t)(g_rtd_np * 2),
+                            (size_t)(g_rtd_np * 2) * sizeof(uint64_t), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+    if (r == VK_SUCCESS) {
+        rtd_print_all(ts, 1);
+        g_rtd_state = 3;
+    } else if (r != VK_NOT_READY || f > g_rtd_frame + 30) {
+        rtd_print_all(NULL, 0);
+        g_rtd_state = 3;
+    }
+}
+static inline void rtd_pre_begin(VkCommandBuffer cb, int p_idx) {
+    if (__builtin_expect(g_rtd_state >= 2, 1)) return;
     if (!VKA_ENV("DM_OPT_RT_DUMP", 0)) return;
     uint64_t vka_frame(void);
     uint64_t f = vka_frame();
-    if (g_rtd_state == 0) {
-        if (!rtd_check_arm(f)) return;
+    if (g_rtd_state == 0 && rtd_check_arm(f)) {
         g_rtd_state = 1; g_rtd_frame = f; g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1;
-    } else if (f != g_rtd_frame) {
+        memset(g_rtd_ts_written, 0, sizeof g_rtd_ts_written);
+        if (rtd_qp_init()) vk.vkCmdResetQueryPool(cb, g_rtd_qp, 0, RTD_MAX_PASS * 2);
+    }
+    if (g_rtd_state == 1 && f != g_rtd_frame) {
         rtd_flush();
-        if (g_rtd_state == 2) return;
+        if (g_rtd_state >= 2) return;
+        g_rtd_frame = f;
+        if (g_rtd_qp_ok == 1 && g_rtd_qp) vk.vkCmdResetQueryPool(cb, g_rtd_qp, 0, RTD_MAX_PASS * 2);
+    }
+    if (g_rtd_state == 1 && g_rtd_np >= 0 && g_rtd_np < RTD_MAX_PASS && g_rtd_qp_ok == 1 && g_rtd_qp) {
+        vk.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_rtd_qp, (uint32_t)(g_rtd_np * 2));
+        g_rtd_ts_written[g_rtd_np] |= 1;
+    }
+}
+static inline void rtd_post_end(VkCommandBuffer cb, int p_idx) {
+    if (__builtin_expect(g_rtd_state != 1, 1)) return;
+    if (p_idx >= 0 && p_idx < RTD_MAX_PASS && g_rtd_qp_ok == 1 && g_rtd_qp) {
+        vk.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_rtd_qp, (uint32_t)(p_idx * 2 + 1));
+        g_rtd_ts_written[p_idx] |= 2;
+    }
+}
+static inline void rtd_pass_begin(int classic, uint32_t w, uint32_t h, int nc, vka_img *const *im, const VkRenderingAttachmentInfo *ca, const VkRenderingAttachmentInfo *dp) {
+    if (__builtin_expect(g_rtd_state == 3, 1)) return;
+    if (!VKA_ENV("DM_OPT_RT_DUMP", 0)) return;
+    uint64_t vka_frame(void);
+    uint64_t f = vka_frame();
+    if (g_rtd_state == 2) { rtd_try_harvest(f); return; }
+    if (g_rtd_state == 0) return; /* armed and reset cleanly in rtd_pre_begin */
+    if (f != g_rtd_frame) {
+        rtd_flush();
+        if (g_rtd_state >= 2) return;
         g_rtd_frame = f;
     }
     if (g_rtd_np >= RTD_MAX_PASS) return;
@@ -938,6 +1041,7 @@ void vka_rp_end(void) {
     if (g_rtd_state == 1 && g_rtd_open >= 0 && g_rtd_open < RTD_MAX_PASS)
         g_rtd_p[g_rtd_open].end_why = g_rp_end_why;
     g_rp_end_why = "other";
+    rtd_post_end(g_cb, g_rtd_open);
     rtd_pass_end();
     pp_end(g_cb);
     vka_barrier_narrow(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
@@ -1235,6 +1339,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         if (fb) {
             VkRenderPassAttachmentBeginInfo ab = {VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO, NULL, na, views};
             VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .pNext = na ? &ab : NULL, .renderPass = rp, .framebuffer = fb, .renderArea = R.area, .clearValueCount = na, .pClearValues = cv};
+            rtd_pre_begin(g_cb, g_rtd_np);
             vk.vkCmdBeginRenderPass(g_cb, &rb, VK_SUBPASS_CONTENTS_INLINE); R.classic = 1;
         }
     }
@@ -1275,6 +1380,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
                 vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
             }
         }
+        rtd_pre_begin(g_cb, g_rtd_np);
         vk.vkCmdBeginRendering(g_cb, &ri);
     }
     rtd_pass_begin(R.classic, aw, ah, n, s_im, ca, dp ? dp : sp);
@@ -2642,16 +2748,18 @@ static int draw_writes(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
 }
 // After a game barrier taken inside the pass (vka_rp_game_barrier): this draw needs the pass ended first when it writes memory (earlier draws of the pass may read what it
 // overwrites), reads the texture pool directly (any texture, the pass's targets among them), or samples a texture whose image the pass draws into
-static int bar_hazard(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
-    if (draw_writes(sh, d)) return 1;
+static int bar_hazard_why(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d, const char **why_out) {
+    if (draw_writes(sh, d)) { if (why_out) *why_out = "bar_write"; return 1; }
     for (int st = 0; st < VKA_NSTAGE; st++) {
         if (!sh[st] || (st == 1 && d->rast_discard)) continue;
-        if (g_wk.pool[st] || g_wk.n[st] < 0) return 1;
+        if (g_wk.n[st] < 0) { if (why_out) *why_out = "bar_neg"; return 1; }
+        if (g_wk.pool[st]) { if (why_out) *why_out = "bar_pool"; return 1; }
         const vka_res *r = g_wk.r[st];
-        for (int i = 0; i < g_wk.n[st]; i++) if (r[i].what == VKA_R_TEX && r[i].tid && vka_tex_id_in_pass_rec(r[i].tid, r[i].dim)) return 1;
+        for (int i = 0; i < g_wk.n[st]; i++) if (r[i].what == VKA_R_TEX && r[i].tid && vka_tex_id_in_pass_rec(r[i].tid, r[i].dim)) { if (why_out) *why_out = "bar_self_att"; return 1; }
     }
     return 0;
 }
+static int bar_hazard(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) { return bar_hazard_why(sh, d, NULL); }
 static int depth_sampled(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d) {
     for (int st = 0; st < VKA_NSTAGE; st++) {
         if (!sh[st] || (st == 1 && d->rast_discard)) continue;
@@ -3735,7 +3843,13 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             }
         }
     }
-    if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; rtd_set_why("bar_hazard"); vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
+    if (R.on && R.bar_pending) {
+        const char *bwhy = "bar_hazard";
+        int same_rt = rt_same(rt, has_rt, &R.rt, R.has_rt);
+        if ((!VKA_ENV("DM_OPT_RP_MERGE", 0) || same_rt) && bar_hazard_why(sh, d, &bwhy)) {
+            g_bar_late++; rtd_set_why(bwhy); vka_rp_end();
+        }
+    }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
     if (R.on && UB.n && ub_hazard(d, sh, mesh, dw, di)) { rtd_set_why("ub_hazard"); vka_rp_end(); }
     if (R.on && (R.df || R.sf) && rt_same(rt, has_rt, &R.rt, R.has_rt)) {   // SetRenderTargets of the same targets between a depth write and sampling depth (or sampling depth then writing it)
         int ds = (R.rt_cont || !R.dread) ? depth_sampled(sh, d) : 0;

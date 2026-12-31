@@ -1034,6 +1034,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
                                                                     (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY)) != 0);
     if (zs) fl |= VK_IMAGE_CREATE_ALIAS_BIT;
     int rta_ok = !zs && !res && !is3d && !is1d && !compressed(f) && im->samples == 1 && im->levels == 1 && im->layers == 1
+                 && f->vk != VK_FORMAT_R8_UNORM && im->w >= 256 && im->h >= 144
                  && (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
                  && !(u & VK_IMAGE_USAGE_STORAGE_BIT)
                  && t->pool && im->pgen && t->mem && t->L.size > 0 && t->L.size <= (4ull << 20)
