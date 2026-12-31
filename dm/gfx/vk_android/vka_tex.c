@@ -305,6 +305,11 @@ static void made_log(void) {
     pthread_mutex_unlock(&g_made_mu);
 }
 static vksoft_set g_soft_hard; static uint64_t g_soft_n, g_soft_bytes, g_soft_made, g_soft_whole;   // (under g_tmu) soft textures ("Soft textures" below): live, the storage bytes left out, made, made whole
+// Progressive mip streaming (DM_OPT_PROG_MIP, under g_tmu): during bursts (>6 MiB/frame) or for single >=4 MiB mipmapped BC/ASTC textures, start at base 1 and upgrade back to mip 0 on quiet frames.
+enum { PMIP_CAP = 1024 };
+static uint64_t g_pmip_q[PMIP_CAP]; static unsigned g_pmip_at, g_pmip_n;
+static uint64_t g_pmip_frame, g_pmip_fbytes, g_pmip_pump_frame, g_pmip_log_frame;
+static uint64_t g_pmip_def_n, g_pmip_def_saved, g_pmip_up_n, g_pmip_up_bytes, g_pmip_skip_n, g_pmip_skip_bytes;
 static int g_imkind;   // (under g_tmu) the image img_create_ makes holds the GPU's own content (ST_ZERO, or a remade GPU-written one): vka_imgmem.c "Two block lists"
 VkResult vka_imem_bind_kind(VkImage img, uint32_t type, const VkMemoryRequirements *mr, int kind, vka_imem *m);   // (vka_imgmem.c)
 static int g_zwant;   // (under g_tmu) img_create_ may make a zero-shared image: vka_tex_get's new image whose content is ST_ZERO ("Zero-shared images" below)
@@ -2666,12 +2671,45 @@ void vka_tex_kind_log(void) {
 }
 // The image of a soft texture made again from level 0 and uploaded whole from its storage, swapped in place (every serial and view that shares it follows; the texture IDs
 // that name it are written again); the old image goes after the submission being recorded, or once its holders let it go. Caller holds nvn_pool_use and g_tmu; 1 = whole
-static int soft_harden(vka_img *im, VkCommandBuffer cb, const char *why) {
+static int pmip_on(void) { return VKA_ENV("DM_OPT_PROG_MIP", 0) > 0; }
+static int pmip_want(const tex_t *t, const vka_fmt *f, int mode) {   // caller holds g_tmu
+    if (!pmip_on() || (mode != ST_TRACK && mode != ST_FILL)) return 0;
+    uint64_t cur = vka_frame();
+    if (cur != g_pmip_frame) { g_pmip_frame = cur; g_pmip_fbytes = 0; }
+    const nvn_texdesc *d = &t->d;
+    vksoft_tex c = {(uint32_t)d->width, (uint32_t)d->height, (uint32_t)d->levels, d->samples > 1 ? (uint32_t)d->samples : 1, f->bw, t->has_layout, t->mem != NULL,
+                    d->target == NVN_TEXTURE_TARGET_2D || d->target == NVN_TEXTURE_TARGET_2D_ARRAY, t->pool && pool_sparse(t->pool),
+                    (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET)) != 0};
+    int cand = f->kind < 3 && vksoft_candidate(&c) && !vksoft_has(&g_soft_hard, (uint64_t)(uintptr_t)t->mem);
+    if (!cand) {
+        if (t->L.size >= 1048576ull) { g_pmip_skip_n++; g_pmip_skip_bytes += t->L.size; }
+        return 0;
+    }
+    uint64_t single = (uint64_t)VKA_ENV("DM_OPT_PROG_MIP_SINGLE_MB", 4) * 1048576ull;
+    uint64_t burst  = (uint64_t)VKA_ENV("DM_OPT_PROG_MIP_BURST_MB", 6) * 1048576ull;
+    if (g_pmip_n >= PMIP_CAP) return 0;
+    return t->L.size >= single || g_pmip_fbytes >= burst;
+}
+static void pmip_enqueue(uint64_t serial, uint64_t saved) {   // caller holds g_tmu
+    if (g_pmip_n >= PMIP_CAP) return;
+    g_pmip_q[(g_pmip_at + g_pmip_n++) % PMIP_CAP] = serial;
+    g_pmip_def_n++; g_pmip_def_saved += saved;
+}
+static void pmip_log_maybe(uint64_t cur) {   // caller holds g_tmu
+    if (!pmip_on() || (g_pmip_log_frame && cur - g_pmip_log_frame < 300)) return;
+    g_pmip_log_frame = cur;
+    if (g_pmip_def_n || g_pmip_skip_n)
+        VLOG("[pmip] frame=%llu deferred=%llu (%.1f MiB mip0) upgraded=%llu (%.1f MiB) skip_non_cand=%llu (%.1f MiB) q=%u",
+             (unsigned long long)cur, (unsigned long long)g_pmip_def_n, g_pmip_def_saved / 1048576.0,
+             (unsigned long long)g_pmip_up_n, g_pmip_up_bytes / 1048576.0,
+             (unsigned long long)g_pmip_skip_n, g_pmip_skip_bytes / 1048576.0, g_pmip_n);
+}
+static int soft_harden_impl(vka_img *im, VkCommandBuffer cb, const char *why, int permanent) {
     if (!im->soft) return 1;
-    vksoft_add(&g_soft_hard, (uint64_t)(uintptr_t)im->mem);   // (textures made over this storage from now on are whole)
+    if (permanent) vksoft_add(&g_soft_hard, (uint64_t)(uintptr_t)im->mem);   // (textures made over this storage from now on are whole)
     if (img_pool_dead(im)) { static _Atomic int k; if (atomic_fetch_add(&k, 1) < 4) VRED("soft texture serial %llu %ux%u format %#x: %s, but its pool was finalized: its finest level cannot be read again (that copy of it is skipped)",
                                                                                    (unsigned long long)im->serial, im->d.width, im->d.height, im->d.format, why); return 0; }
-    tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.d = im->d; t.L = im->L;
+    tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.pool = im->pool; t.d = im->d; t.L = im->L;
     VkCommandBuffer ucb = !vka_scr_up && cb && cb == vka_rp_cb() && vka_up_on() ? vka_up_begin() : VK_NULL_HANDLE, rc = ucb ? ucb : cb;
     vka_img *n = rc ? img_create(&t, &im->f, 0) : NULL;
     if (!n) { if (ucb) vka_up_end();
@@ -2685,17 +2723,43 @@ static int soft_harden(vka_img *im, VkCommandBuffer cb, const char *why) {
     n->img = oi; n->m = om; n->views = ov; n->bytes = 0; g_img_bytes -= ob;
     if (im->holds) { n->zold = im->zold; im->zold = n; }   // (a holder may read im->img unlocked: the old image stays until it lets go, vka_tex_drop)
     else vka_after(vka_fence_last() + 1, img_destroy, n);   // (after the submission being recorded, which may hold commands that read it)
-    im->soft = 0; g_soft_n--; g_soft_bytes -= im->soft_saved; g_soft_whole++;
+    im->soft = 0; im->prog_mip = 0; g_soft_n--; g_soft_bytes -= im->soft_saved; g_soft_whole++;
     atomic_fetch_add_explicit(&g_tgen, 1, memory_order_release);
     unsigned nid = redirty_ids(im);
     vka_img_barrier(rc, im->img, im->aspect, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     if (im->track) upload_tracked(im, &t, rc, 0); else upload_fill(im, &t, rc);
     VkCommandBuffer ec = vka_up_cur(rc); if (ec) vka_barrier(ec);
     if (ucb) { vka_up_point(vka_up_cur(ucb)); vka_up_end(); }
-    if (g_soft_whole <= 4 || !(g_soft_whole & (g_soft_whole - 1)))
+    if (permanent && (g_soft_whole <= 4 || !(g_soft_whole & (g_soft_whole - 1))))
         VLOGQ(tex, "soft texture serial %llu %ux%u layers %u format %#x: %s: made whole (%ux%u → %ux%u, %.1f → %.1f MiB, %u texture IDs written again; %llu so far)", (unsigned long long)im->serial,
              im->d.width, im->d.height, im->layers, im->d.format, why, ow, oh, im->w, im->h, ob / 1048576.0, im->bytes / 1048576.0, nid, (unsigned long long)g_soft_whole);
     return 1;
+}
+static int soft_harden(vka_img *im, VkCommandBuffer cb, const char *why) { return soft_harden_impl(im, cb, why, 1); }
+static void pmip_pump(VkCommandBuffer cb) {   // caller holds nvn_pool_use and g_tmu, outside any render pass
+    if (!pmip_on() || !cb || vka_rp_is_open()) return;
+    uint64_t cur = vka_frame();
+    if (cur != g_pmip_frame) { g_pmip_frame = cur; g_pmip_fbytes = 0; }
+    pmip_log_maybe(cur);
+    if (!g_pmip_n || cur == g_pmip_pump_frame) return;
+    g_pmip_pump_frame = cur;
+    if (g_pmip_fbytes >= 2 * 1048576ull) return;   // wait for a quiet frame after a burst
+    uint64_t budget = (uint64_t)VKA_ENV("DM_OPT_PROG_MIP_BUDGET_MB", 6) * 1048576ull;
+    uint64_t up_bytes = 0; unsigned n_up = 0, tries = g_pmip_n;
+    while (g_pmip_n && tries--) {
+        if (n_up > 0 && up_bytes >= budget) break;
+        uint64_t serial = g_pmip_q[g_pmip_at];
+        g_pmip_at = (g_pmip_at + 1) % PMIP_CAP; g_pmip_n--;
+        smap_ent *e = map_get(serial);
+        vka_img *im = e ? e->im : NULL;
+        if (!im || !im->prog_mip || !im->soft || im->gpu_owned || im->m.z || img_pool_dead(im)) continue;
+        if (nvn_pool_live(im->pool, NULL, NULL) != im->pgen) continue;
+        uint64_t full_b = im->L.size;
+        if (soft_harden_impl(im, cb, "progressive mip upgrade", 0)) {
+            g_pmip_up_n++; g_pmip_up_bytes += full_b;
+            up_bytes += full_b; n_up++;
+        }
+    }
 }
 void vka_tex_soft_copy(vka_img *im, int dst_level, VkCommandBuffer cb) {
     if (!im || !im->soft || dst_level > 0) return;   // (soft changes on the recording thread only; a copy into level 1 or coarser goes into the image's levels: vka_img_lv)
@@ -3689,7 +3753,7 @@ static vka_img *move_create(vka_img *im) {
             if (image_create_view(n, v->f, v->t, v->asp, v->l0, v->nl, v->a0, v->na, &v->swz, &w->v)) { free(w); img_destroy(n); return NULL; }
             *tail = w; tail = &w->next;
         }
-        n->bytes = im->bytes; n->soft = im->soft; n->soft_saved = im->soft_saved;
+        n->bytes = im->bytes; n->soft = im->soft; n->prog_mip = im->prog_mip; n->soft_saved = im->soft_saved;
         return n;
     }
     tex_t t = {0}; t.serial = im->serial; t.mem = (uint8_t *)im->mem; t.d = im->d; t.L = im->L;
@@ -4202,7 +4266,7 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
         if (im && !im->par) big_share(im, t);   // (another texture object of the same storage and shape: DM_VK_BIGIMG_MB diagnostic)
         uint32_t vmin = 0, base = sparse_sampled(t, &f) ? sparse_base(t->pool, t->mem, &t->d, &t->L, &vmin) : 0;
         int mode = 0;
-        int soft = 0;
+        int soft = 0, pmip = 0;
         uint64_t t_new = 0, t_pruned = 0, t_scanned = 0, t_made = 0, maj0 = 0, min0 = 0;
         if (!im) {
             t_new = now_ns(); maj0 = thr_majflt(); min0 = thr_minflt();
@@ -4220,13 +4284,23 @@ vka_img *vka_tex_get(const tex_t *t, VkCommandBuffer cb) {
             if (touch_active()) touch_faults(0);
             t_scanned = now_ns();
             soft = !base && soft_want(t, &f, mode);
-            if (mode == ST_TRACK || mode == ST_FILL) src_willneed(t, nvn_tex_level_offset(&t->d, soft ? soft_levels(d_levels_of(t)) : base));   // (GPU content, ST_ZERO, reads none of
+            if (!base && !soft && pmip_want(t, &f, mode)) { soft = 1; pmip = 1; }
+            uint32_t sbase = soft ? (pmip ? 1 : soft_levels(d_levels_of(t))) : base;
+            if (mode == ST_TRACK || mode == ST_FILL) src_willneed(t, nvn_tex_level_offset(&t->d, sbase));   // (GPU content, ST_ZERO, reads none of
             // it; the image's creation below runs while it is read)
             g_zwant = mode == ST_ZERO && !(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE);   // (size: vkz_candidate)
             g_imkind = mode == ST_ZERO;
-            im = img_create(t, &f, soft ? soft_levels(d_levels_of(t)) : base);
+            im = img_create(t, &f, sbase);
             g_zwant = 0; g_imkind = 0;
-            if (im && soft) soft_note(im, t);   // (a soft texture: from level 1, "Soft textures" above)
+            if (im && soft) {
+                soft_note(im, t);   // (a soft texture: from level 1, "Soft textures" above)
+                if (pmip && im->base == 1 && im->soft) { im->prog_mip = 1; pmip_enqueue(t->serial, im->soft_saved); }
+            }
+            if (im && (mode == ST_TRACK || mode == ST_FILL) && pmip_on()) {
+                uint64_t cur = vka_frame();
+                if (cur != g_pmip_frame) { g_pmip_frame = cur; g_pmip_fbytes = 0; }
+                g_pmip_fbytes += (im->base && t->L.size > im->soft_saved) ? (t->L.size - im->soft_saved) : t->L.size;
+            }
             if (im && g_img_saver.cap && vktl_gone_take(g_saver_gone, vktl_gone_key(t->mem, t->d.width, t->d.height, t->d.format), vka_frame(), VKTL_SHIELD_WINDOW)) {
                 im->saver_recurs = 1; g_img_saver.remade++; g_img_saver.remade_bytes += im->bytes;   // (back soon after the saver took it)
             }
@@ -6479,6 +6553,7 @@ void vka_tex_prepare(VkCommandBuffer cb) {
     nvn_pool_use(1);   // the re-uploads below read guest storage: no pool is finalized (and unmapped) under them. Taken before g_tmu, as write_tex does
     pthread_mutex_lock(&g_tmu);
     pfb_consume_locked();   // completed pool reads protect their images before either eviction pass
+    pmip_pump(cb);          // DM_OPT_PROG_MIP: upgrade deferred mip-1 textures to Full mip 0 on quiet frames
     if (vka_atlas_on() && now_ns() >= g_ao.end) atlas_finish();
     img_drain_blocks(vka_frame(), cb);   // first: its moves' copies come before every upload below, which then write the moved images' new memory
     {   // DM_VK_POOL_REWRITE=<n> (diagnostic, live): each new nonzero value forgets what the pool slots hold and marks every registered texture ID dirty, so this prepare writes every slot again

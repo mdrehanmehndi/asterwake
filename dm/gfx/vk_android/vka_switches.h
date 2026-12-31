@@ -33,7 +33,12 @@
     X(DM_OPT_MESH_PAIR,          1, live, shader, "", 0, "0: disable Alpine mesh wave64 identity-atomic pairing and half-wave broadcast rewrite") \
     X(DM_OPT_MESH_SOA_FIX,       0, live, shader, "", 0, "1: enable component-major mesh vertex order with exact arena-fit bound and rejection logging") \
     X(DM_OPT_OVL_INDEX,          1, restart, fs, "", 0, "0: disable boot-time hash-set index of DM_ROMFS_OVERLAY paths (fall back to per-open FUSE access)") \
+    X(DM_OPT_OPAQUE_VRS,         0, live, draw, "", 0, "0 off; 1=2x1, 2=2x2 on main 1280x720 depth-tested opaque non-blended non-alpha-test draws only (mist/fog & HUD strictly 1x1)") \
     X(DM_OPT_PRESENT_CLAMP,      1, live, present, "", 0, "0: allow VkPresentTimeGOOGLE desiredPresentTime to drift >1 frame period ahead of now when framegen is off") \
+    X(DM_OPT_PROG_MIP,           0, live, tex, "", 0, "1: progressive mip streaming — during >6 MiB/frame bursts or single >=4 MiB mipmapped BC/ASTC textures, upload mip 1..N first and upgrade to Full mip 0 over quiet frames (<=6 MiB/frame)") \
+    X(DM_OPT_PROG_MIP_BUDGET_MB, 6, live, tex, "", 0, "=<MiB>: per-quiet-frame budget for progressive mip upgrades (DM_OPT_PROG_MIP)") \
+    X(DM_OPT_PROG_MIP_BURST_MB,  6, live, tex, "", 0, "=<MiB>: per-frame upload burst threshold that defers mip 0 (DM_OPT_PROG_MIP)") \
+    X(DM_OPT_PROG_MIP_SINGLE_MB, 4, live, tex, "", 0, "=<MiB>: single texture size threshold that defers mip 0 even at frame start (DM_OPT_PROG_MIP)") \
     X(DM_OPT_PASS_PROF,          0, live, perf, "", 0, "1: bracket render passes and compute batches every 60 frames with non-blocking vkCmdWriteTimestamp2 and log top-10 GPU ms passes") \
     X(DM_OPT_RP_END_NARROW,      0, live, draw, "", 0, "1: narrow vka_rp_end() barrier when !R.swrite (drop SHADER_WRITE src and vertex/index/indirect/uniform dst)") \
     X(DM_OPT_RP_MERGE,           0, live, draw, "", 0, "1: defer provably safe mid-pass render-pass splits (zero unsafe barrier drops)") \

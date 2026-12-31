@@ -4181,23 +4181,25 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     if (!mesh) DY_SET1(pr, (uint32_t)(restart), vk.vkCmdSetPrimitiveRestartEnable(g_cb, DY.pr));
     if (V.fsr_pipe) {
         int vm = VKA_ENV("DM_VK_VRS", 1);
+        int om = VKA_ENV("DM_OPT_OPAQUE_VRS", 0);
         VkExtent2D sr = {1, 1};
-        if (vm > 0) {
+        if (vm > 0 || om > 0) {
             if (!fs) g_vrs_sk_nofs++;
             else if (R.ncolor < 1) g_vrs_sk_nort++;
             else {
                 uint64_t fk = fs->key;
                 // OoT ground-mist / volumetric-fog ray-march shaders (GPUPROF #278: 1.136 ms @ 640x360).
                 if (fk == 0x5ad65c0eefd09c7full || fk == 0x04574e4e5bcc2948ull) {
-                    sr = (VkExtent2D){2, 2};
-                    g_vrs_mist++;
-                } else if (vm >= 2) {
+                    if (vm > 0) { sr = (VkExtent2D){2, 2}; g_vrs_mist++; }
+                    // DM_VK_VRS=0 + DM_OPT_OPAQUE_VRS>0: mist/fog stays strictly 1x1 (zero fog flicker!).
+                } else if (vm >= 2 || om > 0) {
                     // DMSH_VK_F_ALPHA_TEST (0x800) is a compile-time capability flag set on 99.5% of FS;
-                    // gate on live runtime alpha_func, depth test (HUD stays 1x1), and 1280x720 target.
+                    // gate on live runtime alpha_func, blend_en (with OM), depth test (HUD stays 1x1), and 1280x720 target.
                     if (!hd) g_vrs_sk_nohd++;
                     else if (R.full_w != 1280 || R.full_h != 720) g_vrs_sk_res++;
                     else if (d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) g_vrs_sk_afunc++;
-                    else sr = vm >= 3 ? (VkExtent2D){2, 2} : (VkExtent2D){2, 1};
+                    else if (om > 0 && d->color.blend_en) g_vrs_sk_afunc++;
+                    else sr = (vm >= 3 || om >= 2) ? (VkExtent2D){2, 2} : (VkExtent2D){2, 1};
                 }
             }
             if (sr.width == 1 && sr.height == 1) g_vrs_1x1++;
@@ -5134,12 +5136,12 @@ void vka_vrs_stats(char *b, size_t n, double frames) {
     uint64_t c1[9] = {g_vrs_1x1, g_vrs_2x1, g_vrs_2x2, g_vrs_mist, g_vrs_sk_nofs, g_vrs_sk_nort, g_vrs_sk_nohd, g_vrs_sk_res, g_vrs_sk_afunc};
     double d[9]; uint64_t sum = 0;
     for (int i = 0; i < 9; i++) { uint64_t df = c1[i] - c0[i]; d[i] = frames > 0 ? df / frames : 0.0; sum += df; c0[i] = c1[i]; }
-    int vm = VKA_ENV("DM_VK_VRS", 1);
+    int vm = VKA_ENV("DM_VK_VRS", 1), om = VKA_ENV("DM_OPT_OPAQUE_VRS", 0);
     if (!n) return;
-    if (frames <= 0 || (!vm && !sum)) { b[0] = 0; return; }
-    if (!V.fsr_pipe) { snprintf(b, n, "vrs per frame (mode=%d, fsr_pipe=0): disabled (no pipeline FSR support)", vm); return; }
-    snprintf(b, n, "vrs per frame (mode=%d, fsr_pipe=1): 1x1 %.1f, 2x1 %.1f, 2x2 %.1f (mist %.1f); skip: nofs %.1f nort %.1f nohd %.1f res %.1f afunc %.1f",
-             vm, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]);
+    if (frames <= 0 || (!vm && !om && !sum)) { b[0] = 0; return; }
+    if (!V.fsr_pipe) { snprintf(b, n, "vrs per frame (mode=%d, opq=%d, fsr_pipe=0): disabled (no pipeline FSR support)", vm, om); return; }
+    snprintf(b, n, "vrs per frame (mode=%d, opq=%d, fsr_pipe=1): 1x1 %.1f, 2x1 %.1f, 2x2 %.1f (mist %.1f); skip: nofs %.1f nort %.1f nohd %.1f res %.1f afunc %.1f",
+             vm, om, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8]);
 }
 void vka_draw_stats(uint64_t *draws, uint64_t *skipped, uint64_t *dispatches, uint64_t *pipelines) {
     if (draws) *draws = g_draws; if (skipped) *skipped = g_skipped; if (dispatches) *dispatches = g_dispatches; if (pipelines) *pipelines = 0;
