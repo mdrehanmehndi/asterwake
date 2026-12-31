@@ -3023,6 +3023,17 @@ static void img_saver_log(int requested) {   // caller holds g_tmu
          g_img_saver.slack / (double)VKTL_MIB, g_img_saver.drain_freed / (double)VKTL_MIB, (unsigned long long)g_img_saver.evicted, g_img_saver.evicted_bytes / (double)VKTL_MIB,
          (unsigned long long)g_img_saver.remade, g_img_saver.remade_bytes / (double)VKTL_MIB, VKTL_SHIELD_WINDOW, g_img_saver.placed / (double)VKTL_MIB);
 }
+void vka_stab_mem(uint64_t *gpu_mb, uint64_t *swap_mb, uint64_t *anon_mb, uint64_t *freeblk_mb) {
+    if (pthread_mutex_trylock(&g_tmu) == 0) {
+        if (gpu_mb) *gpu_mb = g_img_saver.gpu >> 20;
+        if (swap_mb) *swap_mb = g_img_saver.swap >> 20;
+        if (anon_mb) *anon_mb = g_img_saver.anon >> 20;
+        if (freeblk_mb) *freeblk_mb = g_img_saver.slack >> 20;
+        pthread_mutex_unlock(&g_tmu);
+    } else {
+        if (gpu_mb) *gpu_mb = 0; if (swap_mb) *swap_mb = 0; if (anon_mb) *anon_mb = 0; if (freeblk_mb) *freeblk_mb = 0;
+    }
+}
 static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg);
 void vka_tex_cache_stats(char *b, size_t n) {   // the `ctl stats` line's texture-cache state (vka_ctl.c): the same numbers as img_diag, plus the counters since start
     vktl_cfg c = img_cfg();

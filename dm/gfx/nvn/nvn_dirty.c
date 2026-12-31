@@ -62,7 +62,7 @@ static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;   // Pool creation
 static uintptr_t g_untracked_lo, g_untracked_hi;   // a give-back of an untracked range, under g_slot_mu
 static pthread_cond_t g_untracked_cv = PTHREAD_COND_INITIALIZER;
 #endif
-static _Atomic uint64_t g_mp_calls, g_mp_pages, g_mp_ticks;   // This module's mprotect: call count, pages covered, time spent (mach timebase, safe in the page-fault path too)
+static _Atomic uint64_t g_mp_calls, g_mp_pages, g_mp_ticks, g_fault_ticks;   // This module's mprotect: call count, pages covered, time spent (mach timebase, safe in the page-fault path too)
 // Failed mprotect calls: counted, with the last one's errno, address, length and protection (nvn_dirty_mp_fail, nvn_dirty_debug). A page's state follows what mprotect did, not
 // what was asked: a protection that failed leaves the page NONE (writable) and GEN_UNPROT, an unprotection that failed leaves it PROT. Until 2026-11-09 a failure was only counted
 // and the pages were marked PROT anyway: a page left writable never faulted, every later CPU write into it was missed and its textures kept their first upload
@@ -185,6 +185,7 @@ static void fault_run(range_t *r, uintptr_t *p, uintptr_t *q) {
 static int on_fault(void *addr, int is_write, void *uc) {
     (void)uc;
     if (!is_write) return 0;
+    uint64_t _tf0 = plat_abs_time();
     uintptr_t a = (uintptr_t)addr; int ours = 0, n = atomic_load(&g_nr);
     for (int i = 0; i < n; i++)   // Every range sharing the page must be released: releasing only one leaves the other range's state at "protected", and later writes no longer fault and are missed
         { range_t *r = rg(i); if (live_at(i) && a >= r->base && a < r->end) {
@@ -195,6 +196,7 @@ static int on_fault(void *addr, int is_write, void *uc) {
                 release_pages(r, p, q, &g_faults);   // (the faulting page among them, in one mprotect with its run)
             }
             ours |= release_page(r, f, &g_faults); } }   // its state now: NONE (released above or by another thread) claims it; still PROT tries the page alone
+    if (ours) atomic_fetch_add(&g_fault_ticks, plat_abs_time() - _tf0);
     return ours;
 }
 // Unprotect pages p..q of a range with one mprotect per run of protected pages (a host write over a whole texture, e.g. WriteTexels, used to make one system call per 16 KB page:
@@ -491,6 +493,11 @@ void nvn_dirty_slot_stats(int *live, int *used_slots, uint64_t *adds_total) {
     *live = active; *used_slots = n; *adds_total = atomic_load(&g_adds_total);
 }
 void nvn_dirty_stats(uint64_t *faults, uint64_t *preps) { *faults = atomic_load(&g_faults); *preps = atomic_load(&g_preps); }
+void nvn_dirty_fault_stats(uint64_t *faults, uint64_t *ns) {
+    static plat_timebase_t tb; if (!tb.denom) plat_timebase(&tb);
+    if (faults) *faults = atomic_load(&g_faults);
+    if (ns) *ns = atomic_load(&g_fault_ticks) * tb.numer / tb.denom;
+}
 void nvn_dirty_mp_fail(uint64_t *fails, int *err) { *fails = atomic_load(&g_mp_fail); *err = atomic_load(&g_mp_errno); }
 void nvn_dirty_mp_stats(uint64_t *calls, uint64_t *pages, uint64_t *ns) {
     static plat_timebase_t tb; if (!tb.denom) plat_timebase(&tb);

@@ -2234,6 +2234,19 @@ __attribute__((weak)) void mtl_frame_extra(uint64_t f, char *out, size_t n) { (v
 __attribute__((weak)) void mtl_gpu_extra(uint64_t f, char *out, size_t n) { (void)f; if (n) out[0] = 0; }
 __attribute__((weak)) int dm_guest_wait_take(uint64_t *total_ns, uint64_t *max_ns, uint64_t *sleep_ns, uint64_t *native_ns, char *what, size_t n) { (void)total_ns; (void)max_ns; (void)sleep_ns; (void)native_ns; if (n) what[0] = 0; return 0; }   // (the host's hle_thread.c: this thread's guest waits)
 __attribute__((weak)) void dm_fs_time(uint64_t *open_ns, uint64_t *read_ns, uint64_t *read_bytes) { if (open_ns) *open_ns = 0; if (read_ns) *read_ns = 0; if (read_bytes) *read_bytes = 0; }   // (the host's hle_fs.c; graphics unit tests link without it)
+__attribute__((weak)) uint64_t dm_fs_open_count(void) { return 0; }
+__attribute__((weak)) void vka_stab_extra(uint64_t *replay_ns, uint64_t *pool_ns, uint64_t *gpu_mb, uint64_t *swap_mb, uint64_t *anon_mb, uint64_t *freeblk_mb) {
+    if (replay_ns) *replay_ns = 0; if (pool_ns) *pool_ns = 0;
+    if (gpu_mb) *gpu_mb = 0; if (swap_mb) *swap_mb = 0; if (anon_mb) *anon_mb = 0; if (freeblk_mb) *freeblk_mb = 0;
+}
+static double g_stab_fr, g_stab_sync_ms, g_stab_up_ms;
+static int stab_cmp_f(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+static float stab_pct(float *arr, int n, int pct) {
+    if (n <= 0) return 0.0f;
+    qsort(arr, (size_t)n, sizeof(float), stab_cmp_f);
+    int idx = (n * pct) / 100; if (idx >= n) idx = n - 1;
+    return arr[idx];
+}
 static lf_rec g_lf[LFN];
 __attribute__((weak)) void dm_longframe_note(const char *what) { LOG("[longframe] %s", what); }   // Default (graphics unit tests); the strong definition in the host's diag.c adds scene context and writes perf.txt
 extern void mtl_create_ns(uint64_t *lib_ns, uint64_t *pso_ns); extern void mtl_hybrid_stats(uint64_t *draws, uint64_t *made, uint64_t *none); extern uint64_t mtl_upload_bytes(void); extern void mtl_pkg_stats(uint64_t *uploads, uint64_t *reuploads);
@@ -2777,6 +2790,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         double fr = (t0 - prev_in) / 1e6, wk = (t0 - prev_out) / 1e6, nv = atomic_exchange(&g_nvn_ns, 0) / 1e6;
         tpush(0, fr); tpush(1, wk); tpush(2, nv);
         double sync_ms = atomic_exchange(&g_sync_ns, 0) / 1e6;
+        g_stab_fr = fr; g_stab_sync_ms = sync_ms;
         trow(f, "@frame_ms", fr); trow(f, "@work_ms", wk); trow(f, "@nvn_ms", nv); trow(f, "@sync_ms", sync_ms); trow(f, "@itv", (double)present_itv(o));
         // Slow-frame attribution (taken only when DM_NVN_TSV is on): this frame's present-thread CPU time (−1 if the thread changed), CPU of all threads in the process, acquire wait accumulated per frame, present call time (same base as the GPU / on-screen present times: ms since process start)
         trow(f, "@wait_ms", g_acq_wait_ns / 1e6); trow(f, "@pq_wait_ms", g_pq_wait_ns / 1e6);
@@ -2803,7 +2817,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         trow(f, "@faults", (double)(fa_ - pfa)); trow(f, "@reuploads", (double)(re_ - pre_)); pfa = fa_; pre_ = re_;
         static uint64_t pmc, pmp, pmn; uint64_t mc_, mpg_, mn_; nvn_dirty_mp_stats(&mc_, &mpg_, &mn_);
         trow(f, "@mprotect_calls", (double)(mc_ - pmc)); trow(f, "@mprotect_pages", (double)(mpg_ - pmp)); trow(f, "@mprotect_ms", (mn_ - pmn) / 1e6); pmc = mc_; pmp = mpg_; pmn = mn_;
-        double up_ms = mtl_upload_ns_take() / 1e6; trow(f, "@upload_ms", up_ms);
+        double up_ms = mtl_upload_ns_take() / 1e6; trow(f, "@upload_ms", up_ms); g_stab_up_ms = up_ms;
         trow(f, "@upload_gpu_ms", mtl_upload_gpu_ns_take() / 1e6);
         // Accounting: number of synchronous creations on the submit thread this frame + a timestamp on the same clock as UIMSG (offline, frames are split into front end / loading / in-run by the loading screen intervals)
         static uint64_t plib, ppso; uint64_t lib_, pso_; mtl_create_stats(&lib_, &pso_);
@@ -2846,6 +2860,75 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     } else atomic_store(&g_nvn_ns, 0);
     g_acq_wait_ns = g_pq_wait_ns = 0;
     if (f >= 8) { double g = mtl_gpu_ms(f - 8); if (g >= 0) { tpush(3, g); trow(f - 8, "@gpu_ms", g); g_hr[g_hn++ % HRN] = g; }   // GPU time is taken 8 frames late (already completed)
+        {   static int stab_on = -1;
+            if (stab_on < 0) { const char *e = getenv("DM_OPT_STAB_LOG"); stab_on = e && atoi(e) != 0; }
+            if (stab_on) {
+                enum { SM = 256 };
+                static uint64_t st_sec, st_win_t0;
+                static uint64_t p_opn, p_opns, p_maj, p_wrf, p_wrns, p_rep, p_pol, p_pso, p_pns, p_up;
+                static int st_init, sn, gn;
+                static float a_ft[SM], a_gw[SM], a_rep[SM], a_fen[SM], a_gpu[SM];
+                static uint64_t s_pso, s_pns, s_up, s_opn, s_opns, s_maj, s_wrf, s_wrns, s_pol;
+                static double s_up_ms;
+                uint64_t cur_ns = t0;
+                uint64_t op_n = dm_fs_open_count(), op_ns = 0, rd_ns = 0, rd_b = 0; dm_fs_time(&op_ns, &rd_ns, &rd_b);
+                uint64_t wr_f = 0, wr_ns = 0; nvn_dirty_fault_stats(&wr_f, &wr_ns);
+                uint64_t rep_ns = 0, pol_ns = 0, gpu_mb = 0, swp_mb = 0, ano_mb = 0, fbk_mb = 0;
+                vka_stab_extra(&rep_ns, &pol_ns, &gpu_mb, &swp_mb, &ano_mb, &fbk_mb);
+                uint64_t l_n = 0, p_n = 0, l_ns = 0, p_ns = 0, u_n = 0, r_n = 0;
+                mtl_create_stats(&l_n, &p_n); mtl_create_ns(&l_ns, &p_ns); mtl_pkg_stats(&u_n, &r_n);
+                struct rusage ru; getrusage(RUSAGE_SELF, &ru);
+                uint64_t maj = (uint64_t)ru.ru_majflt;
+                if (!st_init) {
+                    st_win_t0 = cur_ns;
+                    p_opn = op_n; p_opns = op_ns; p_maj = maj; p_wrf = wr_f; p_wrns = wr_ns;
+                    p_rep = rep_ns; p_pol = pol_ns; p_pso = p_n; p_pns = p_ns; p_up = u_n;
+                    st_init = 1;
+                } else {
+                    lf_rec *r = &g_lf[f % LFN];
+                    if (sn < SM) {
+                        a_ft[sn] = (float)g_stab_fr;
+                        a_fen[sn] = (float)g_stab_sync_ms;
+                        a_rep[sn] = (float)((rep_ns - p_rep) / 1e6);
+                        a_gw[sn] = 0.0f;
+                        if (r->f == f) {
+                            const char *gp = strstr(r->ex, "guest waits ");
+                            if (gp) a_gw[sn] = (float)strtod(gp + 12, NULL);
+                        }
+                        sn++;
+                    }
+                    if (g >= 0.0 && gn < SM) a_gpu[gn++] = (float)g;
+                    s_pso += (p_n - p_pso); s_pns += (p_ns - p_pns);
+                    s_up += (u_n - p_up); s_up_ms += g_stab_up_ms;
+                    s_opn += (op_n - p_opn); s_opns += (op_ns - p_opns);
+                    s_maj += (maj - p_maj);
+                    s_wrf += (wr_f - p_wrf); s_wrns += (wr_ns - p_wrns);
+                    s_pol += (pol_ns - p_pol);
+                    p_opn = op_n; p_opns = op_ns; p_maj = maj; p_wrf = wr_f; p_wrns = wr_ns;
+                    p_rep = rep_ns; p_pol = pol_ns; p_pso = p_n; p_pns = p_ns; p_up = u_n;
+                    double dt_s = (cur_ns - st_win_t0) / 1e9;
+                    if (dt_s >= 1.0 && sn > 0) {
+                        st_sec++;
+                        float ft50 = stab_pct(a_ft, sn, 50), ft95 = stab_pct(a_ft, sn, 95), ftmx = a_ft[sn - 1];
+                        float gw50 = stab_pct(a_gw, sn, 50), gwmx = a_gw[sn - 1];
+                        float rp50 = stab_pct(a_rep, sn, 50), rpmx = a_rep[sn - 1];
+                        float fn50 = stab_pct(a_fen, sn, 50), fnmx = a_fen[sn - 1];
+                        float gp50 = stab_pct(a_gpu, gn, 50), gp95 = stab_pct(a_gpu, gn, 95), gpmx = gn ? a_gpu[gn - 1] : 0.0f;
+                        LOG("[stab] sec=%llu frames=%d fps=%.1f ft=%.1f/%.1f/%.1f gpu=%.1f/%.1f/%.1f gwait=%.1f/%.1f replay=%.1f/%.1f fence=%.1f/%.1f pso=%llu(%.1f) texup=%llu(%.1f) opens=%llu(%.1f) pool=%.1f majflt=%llu wrflt=%llu(%.1f) step=%d gpu_mb=%llu swap_mb=%llu anon_mb=%llu freeblk_mb=%llu mono_s=%.3f",
+                            (unsigned long long)st_sec, sn, sn / dt_s,
+                            ft50, ft95, ftmx, gp50, gp95, gpmx, gw50, gwmx, rp50, rpmx, fn50, fnmx,
+                            (unsigned long long)s_pso, s_pns / 1e6, (unsigned long long)s_up, s_up_ms,
+                            (unsigned long long)s_opn, s_opns / 1e6, s_pol / 1e6,
+                            (unsigned long long)s_maj, (unsigned long long)s_wrf, s_wrns / 1e6,
+                            atomic_load(&g_fs_k), (unsigned long long)gpu_mb, (unsigned long long)swp_mb, (unsigned long long)ano_mb, (unsigned long long)fbk_mb,
+                            cur_ns / 1e9);
+                        sn = gn = 0; st_win_t0 = cur_ns;
+                        s_pso = s_pns = s_up = s_opn = s_opns = s_maj = s_wrf = s_wrns = s_pol = 0;
+                        s_up_ms = 0.0;
+                    }
+                }
+            }
+        }
         { lf_rec *r = &g_lf[(f - 8) % LFN]; if (g >= 0 && r->f == f - 8) mtl_ab_gpu(f - 8, g, r->fr); }   // DM_AB phases
         { lf_rec *r = &g_lf[(f - 8) % LFN];   // long-frame log (on by default, DM_LONGFRAME=0 turns it off): a line is printed only when the whole frame > 20 ms or GPU > 16.7 ms, and it is clearly above recent conditions
           static int on = -1; if (on < 0) { const char *e = getenv("DM_LONGFRAME"); on = !(e && !strcmp(e, "0")); }

@@ -100,8 +100,20 @@ static void pp_harvest(uint64_t cur_frame) {
             double span = (ps->n > 0 && ts[2 * ps->n - 1] > ts[0]) ? (double)(ts[2 * ps->n - 1] - ts[0]) * g_pp_tick_ns / 1e6 : tot;
             for (int i = 0; i < na; i++) for (int j = i + 1; j < na; j++)
                 if (ag[j].ms > ag[i].ms) { agg_t tmp = ag[i]; ag[i] = ag[j]; ag[j] = tmp; }
-            int top = na < 10 ? na : 10;
-            VLOG("passprof frame %llu: total=%.2f ms gaps=%.2f ms span=%.2f ms (%d brackets, %d keys, top %d)",
+            int pp_full = VKA_ENV("DM_OPT_PASS_PROF", 0) != 0;
+            int stab_only = !pp_full && VKA_ENV("DM_OPT_STAB_LOG", 0) != 0;
+            if (stab_only) {
+                static uint64_t g_last_spike_ns;
+                uint64_t tnow = now_ns();
+                if (tot <= 32.0 || (g_last_spike_ns && tnow - g_last_spike_ns < 5000000000ull)) {
+                    ps->state = 0; ps->n = 0; ps->open_i = -1;
+                    continue;
+                }
+                g_last_spike_ns = tnow;
+            }
+            int top = stab_only ? (na < 6 ? na : 6) : (na < 10 ? na : 10);
+            VLOG("%s frame %llu: total=%.2f ms gaps=%.2f ms span=%.2f ms (%d brackets, %d keys, top %d)",
+                 stab_only ? "[stab-spike]" : "passprof",
                  (unsigned long long)ps->frame, tot, gaps, span, ps->n, na, top);
             for (int i = 0; i < top; i++) {
                 double pct = tot > 0.0 ? ag[i].ms * 100.0 / tot : 0.0;
@@ -110,7 +122,7 @@ static void pp_harvest(uint64_t cur_frame) {
                      ag[i].is_comp == 2 ? " [MEMU]" : ag[i].is_comp ? " [CS]" : "",
                      ag[i].ms, pct, ag[i].draws, ag[i].mesh_draws, ag[i].cnt);
             }
-            if (ps->n > 1) {
+            if (!stab_only && ps->n > 1) {
                 typedef struct { double ms; int idx; } gap_t;
                 gap_t gs[PP_MAX]; int ng = 0;
                 for (int i = 1; i < ps->n; i++) {
@@ -136,7 +148,9 @@ static void pp_harvest(uint64_t cur_frame) {
 static void opt5b_tick(uint64_t f);
 static void pp_sub_begin(VkCommandBuffer cb) {
     uint64_t vka_frame(void);
-    g_pp_on = VKA_ENV("DM_OPT_PASS_PROF", 0) != 0;
+    int pp_full = VKA_ENV("DM_OPT_PASS_PROF", 0) != 0;
+    int stab_on = VKA_ENV("DM_OPT_STAB_LOG", 0) != 0;
+    g_pp_on = pp_full || stab_on;
     if (!g_pp_on) { g_pp_rec = -1; return; }
     pp_init();
     if (g_pp_ok <= 0) { g_pp_rec = -1; return; }
@@ -146,10 +160,11 @@ static void pp_sub_begin(VkCommandBuffer cb) {
         if (g_pp[g_pp_rec].frame != f) { g_pp[g_pp_rec].state = 2; g_pp[g_pp_rec].open_i = -1; g_pp_rec = -1; }
         else { g_pp[g_pp_rec].fence = vka_rp_fence(); return; }
     }
-    if (g_pp_on && (f % 300) == 0 && f > 0) {
+    if (pp_full && (f % 300) == 0 && f > 0) {
         opt5b_tick(f);
     }
-    if (f != g_pp_last_frame && (f % 60) == 0) {
+    uint64_t mod_f = pp_full ? 60 : 5;
+    if (f != g_pp_last_frame && (f % mod_f) == 0) {
         int slot = -1;
         for (int i = 0; i < PP_SLOTS; i++) if (g_pp[i].state == 0) { slot = i; break; }
         if (slot >= 0) {

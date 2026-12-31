@@ -35,6 +35,7 @@
     X(DM_OPT_PASS_PROF,          0, live, perf, "", 0, "1: bracket render passes and compute batches every 60 frames with non-blocking vkCmdWriteTimestamp2 and log top-10 GPU ms passes") \
     X(DM_OPT_RP_END_NARROW,      0, live, draw, "", 0, "1: narrow vka_rp_end() barrier when !R.swrite (drop SHADER_WRITE src and vertex/index/indirect/uniform dst)") \
     X(DM_OPT_RP_MERGE,           0, live, draw, "", 0, "1: defer provably safe mid-pass render-pass splits (zero unsafe barrier drops)") \
+    X(DM_OPT_STAB_LOG,           0, live, perf, "", 0, "1: emit compact 1-second [stab] telemetry line + spike-only (>32 ms GPU, <=1/5s) top-6 GPU pass X-ray") \
     X(DM_OPT_RP_SPLIT_LOG,       0, live, perf, "", 0, "1: log exact vka_rp_end() split reason per pass inside the armed rtdump frame") \
     X(DM_OPT_RT_ALIAS,           0, restart, mem, "", 0, "1: alias overlapping GPU-only non-block_pair slab RTs onto shared VkDeviceMemory via NVN2 (pool, pgen, offset_range)") \
     X(DM_OPT_RT_DUMP,            0, live, perf, "", 0, "1: one-shot render-graph & pool_va RT lifetime dump on the first frame after frame 900 with >=15 render passes") \

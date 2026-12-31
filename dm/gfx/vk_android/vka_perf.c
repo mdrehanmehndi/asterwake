@@ -499,6 +499,15 @@ void mtl_frame_extra(uint64_t f, char *out, size_t n) {
     } else if (n) out[0] = 0;
     proom = room; psub = sub; penc = enc; psave = save; ppw = pw; ppl = pl; pplb = plb; ppln = pln; pgv = gv; pwr = wr; pwo = wo; pt = t; psc = sc; pnn = nn; pnns = nns; memcpy(pnsp, nsp, sizeof pnsp); memcpy(puq, uq, sizeof puq); pscn = scn; pscns = scns; pscr = scr; memcpy(pim, imm, sizeof pim); init = 1;
 }
+void vka_stab_mem(uint64_t *gpu_mb, uint64_t *swap_mb, uint64_t *anon_mb, uint64_t *freeblk_mb);
+void vka_stab_extra(uint64_t *replay_ns, uint64_t *pool_ns, uint64_t *gpu_mb, uint64_t *swap_mb, uint64_t *anon_mb, uint64_t *freeblk_mb) {
+    uint64_t room = 0, sub = 0, pl = 0, plb = 0, pln = 0, gv = 0, wr = 0, wo = 0;
+    vka_worker_waits(&room, &sub);
+    vka_mem_waits(&pl, &plb, &pln, &gv, &wr, &wo);
+    if (replay_ns) *replay_ns = sub;
+    if (pool_ns) *pool_ns = pl + gv;
+    vka_stab_mem(gpu_mb, swap_mb, anon_mb, freeblk_mb);
+}
 void mtl_gpu_extra(uint64_t f, char *out, size_t n) {
     double s = vka_gpu_span_ms(f), b = mtl_gpu_ms(f);
     if (!n) return;
