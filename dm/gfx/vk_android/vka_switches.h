@@ -432,6 +432,8 @@
     X(DM_VK_PRETRANSFORM,        1, live, present, "", 0, "0: no pre-rotation: the compositor rotates the picture instead of it being drawn in the panel's own...") \
     X(DM_VK_PREWARM,             V.qcom_old ? 0 : 4, restart, pso, "", 0, "=<n>: threads that make the prewarm list's pipelines (vk_pipelines-<driver>.keys, the keys of earlier runs on...") \
     X(DM_VK_PREWARM_FILE,        VKS_AT_USE, restart, pso, "", 0, "=<file>: the prewarm list's path; default <DM_VK_PCACHE file>.keys, else $DM_TEMP/vk_pipelines-<driver>.keys...") \
+    X(DM_VK_PREWARM_GPL,         0, restart, pso, "", 0, "1: prewarm compiles graphics pipelines via gpl_link() (matching live DM_VK_PSOPT=0 disk-cache keys) instead of full_pipeline()") \
+    X(DM_VK_PREWARM_START,       0, restart, pso, "", 0, "=<n>: start prewarm at ordered recipe index n for safe chunked warming into Mesa disk cache") \
     X(DM_VK_PREWARM_PURGE,       1, live, shader, "", 0, "0: disable Swap2-Native mallopt purge after bulk shader module drops") \
     X(DM_VK_PREWARM_HEAVY_MS,    1000, restart, pso, "", 0, "=<ms>: a prewarm thread holds its next compile while any pipeline build in the process has run this long, or...") \
     X(DM_VK_PREWARM_KEEP,        16384, live, pso, "", 0, "=<n>: the prewarm list keeps at most the newest n records when written; the oldest loaded keys (ones no...") \

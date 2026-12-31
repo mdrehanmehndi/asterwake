@@ -2590,6 +2590,14 @@ static void pw_start(void) {
     int saver = pw_pick_on();   // (DM_VK_PREWARM_PICK, default the saver)
     if (saver) heavy_load();   // select with the shaders earlier runs found long on this driver
     if (g_pw_target && !pw_order(saver)) { atomic_store(&g_prepare_state, -3); return; }
+    uint32_t pstart = (uint32_t)VKA_ENV("DM_VK_PREWARM_START", 0);
+    if (pstart > g_pw_target) pstart = g_pw_target;
+    if (pstart > 0) {
+        if (pstart < g_pw_mesh) atomic_store(&g_pw_next_mesh, pstart);
+        else { atomic_store(&g_pw_next_mesh, g_pw_mesh); atomic_store(&g_pw_next, pstart - g_pw_mesh); }
+        atomic_store(&g_pw_checked, pstart);
+        VLOGQ(pso, "prewarm: resuming from ordered recipe %u of %u (DM_VK_PREWARM_START)", pstart, g_pw_target);
+    }
     // With the boot hold, as many threads as its slots (DM_VK_PREPARE_SLOTS); once play starts, the gate's play cap applies. Without the hold, at most 4 threads.
     int hold = VKA_ENV("DM_VK_PREPARE", 1) ? VKA_ENV("DM_VK_PREPARE_SLOTS", VKPG_CAP_MAX) : 0;
     if (hold > nt) nt = hold;
@@ -2829,7 +2837,7 @@ static void gfx_build(gval *g, size_t len, vka_shader *const sh[VKA_NSTAGE], con
     VkPipeline p = VK_NULL_HANDLE; int linked = 0, bg = async == 1, ready = -1;   // ready: a frame-path link's shader libraries were made already (-1: no such link)
     pstate *P = calloc(1, sizeof *P);
     if (P && pstate_fill(P, sh, lay, k)) {   // (else logged by vka_shader_module)
-        if (bg && gpl_on() && !P->mesh) {
+        if ((bg || (prewarm && VKA_ENV("DM_VK_PREWARM_GPL", 0))) && gpl_on() && !P->mesh) {
             uint64_t t1 = now_ns();
             p = gpl_link(P, k, NULL);
             if (p) { linked = 1; pthread_mutex_lock(&g_mu); g_ngfx++; g_create_ms += (now_ns() - t1) / 1e6; pthread_mutex_unlock(&g_mu); }
