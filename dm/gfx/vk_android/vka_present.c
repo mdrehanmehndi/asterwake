@@ -909,7 +909,10 @@ static int swap_create(void) {
         else { g_dev_refused = 1; VRED_ONCE("device scaling: buffer %ux%u outside the surface's %ux%u..%ux%u: the present scales (bilinear)", bw, bh, caps.minImageExtent.width, caps.minImageExtent.height,
                        caps.maxImageExtent.width, caps.maxImageExtent.height); }
     }
-    uint32_t n = caps.minImageCount < 3 ? 3 : caps.minImageCount; if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount; if (n > MAXIMG) n = MAXIMG;
+    int sw_n = VKA_ENV("DM_VK_SWAP_IMAGES", 0);
+    uint32_t n = sw_n >= 2 && sw_n <= MAXIMG ? (uint32_t)sw_n : (caps.minImageCount < 3 ? 3 : caps.minImageCount);
+    if (caps.minImageCount && n < caps.minImageCount) n = caps.minImageCount;
+    if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount; if (n > MAXIMG) n = MAXIMG;
     VkCompositeAlphaFlagBitsKHR ca = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR :
                                      caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR ? VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR : (VkCompositeAlphaFlagBitsKHR)(caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha);
     VkSwapchainKHR old = g_swap;

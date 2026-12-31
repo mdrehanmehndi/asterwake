@@ -16,11 +16,11 @@ static inline uint64_t vkhw_note(vkhw *h, uint64_t now, uint64_t win, uint64_t v
     if (v > h->hw[0]) h->hw[0] = v;
     return h->hw[0] > h->hw[1] ? h->hw[0] : h->hw[1];
 }
-// Even a short submission owns its whole block until its fence passes. Start small on Strong.
+// Even a short submission owns its whole block until its fence passes. Both RAM saver levels start small.
 // Only the first block qualifies, and only for a request up to 1 MiB. A stream of large layers (e.g. 2.25 MiB each)
 // would waste nearly half of each small block. Growing submissions use the usual prewarmed 16 MiB blocks.
 static inline uint64_t vkhw_block_bytes(int saver, int first, uint64_t n) {
-    if (saver >= 2 && first && n <= (1u << 20)) return 4u << 20;
+    if (saver > 0 && first && n <= (1u << 20)) return 4u << 20;
     return n <= (16u << 20) ? 16u << 20 : (n + 65535) & ~UINT64_C(65535);
 }
 // Only for a block whose fence has passed. The pressure cap can shrink the usual allowance, never enlarge it.

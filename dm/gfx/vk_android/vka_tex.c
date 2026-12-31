@@ -1076,6 +1076,7 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
     if (zs) fl |= VK_IMAGE_CREATE_ALIAS_BIT;
     int rta_ok = !zs && !res && !is3d && !is1d && !compressed(f) && im->samples == 1 && im->levels == 1 && im->layers == 1
                  && f->vk != VK_FORMAT_R8_UNORM && im->w >= 256 && im->h >= 144
+                 && !vka_rta_is_banned(im->w, im->h, (uint32_t)f->vk)
                  && (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
                  && !(u & VK_IMAGE_USAGE_STORAGE_BIT)
                  && t->pool && im->pgen && t->mem && t->L.size > 0 && t->L.size <= (4ull << 20)
@@ -3024,15 +3025,18 @@ static void img_saver_log(int requested) {   // caller holds g_tmu
          (unsigned long long)g_img_saver.remade, g_img_saver.remade_bytes / (double)VKTL_MIB, VKTL_SHIELD_WINDOW, g_img_saver.placed / (double)VKTL_MIB);
 }
 void vka_stab_mem(uint64_t *gpu_mb, uint64_t *swap_mb, uint64_t *anon_mb, uint64_t *freeblk_mb) {
+    static uint64_t lg, ls, la, lf;
     if (pthread_mutex_trylock(&g_tmu) == 0) {
-        if (gpu_mb) *gpu_mb = g_img_saver.gpu >> 20;
-        if (swap_mb) *swap_mb = g_img_saver.swap >> 20;
-        if (anon_mb) *anon_mb = g_img_saver.anon >> 20;
-        if (freeblk_mb) *freeblk_mb = g_img_saver.slack >> 20;
+        if (g_img_saver.gpu) lg = g_img_saver.gpu >> 20;
+        if (g_img_saver.swap) ls = g_img_saver.swap >> 20;
+        if (g_img_saver.anon) la = g_img_saver.anon >> 20;
+        lf = g_img_saver.slack >> 20;
         pthread_mutex_unlock(&g_tmu);
-    } else {
-        if (gpu_mb) *gpu_mb = 0; if (swap_mb) *swap_mb = 0; if (anon_mb) *anon_mb = 0; if (freeblk_mb) *freeblk_mb = 0;
     }
+    if (gpu_mb) *gpu_mb = lg;
+    if (swap_mb) *swap_mb = ls;
+    if (anon_mb) *anon_mb = la;
+    if (freeblk_mb) *freeblk_mb = lf;
 }
 static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg);
 void vka_tex_cache_stats(char *b, size_t n) {   // the `ctl stats` line's texture-cache state (vka_ctl.c): the same numbers as img_diag, plus the counters since start
@@ -3193,15 +3197,24 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
         // MemAvailable-driven swap-pressure clamp paired with the non-double-counted total.
         static int swap_clamped;
         uint64_t swap_mib = g_img_saver.swap >> 20;
-        if (budget_mb <= 0 && swap_mib > 160) {
+        uint64_t anon_mib = g_img_saver.anon >> 20;
+        int evict_fix = VKA_ENV("DM_OPT_SAVER_EVICT_FIX", 1) != 0;
+        int over_budget = in.saver_budget && in.process_total > in.saver_budget;
+        if (budget_mb <= 0 && (swap_mib > 160 || (evict_fix && (over_budget || (g_img_saver.cpu_known && anon_mib < 600))))) {
             uint64_t avail_budget = in.mem_avail ? vktl_sub(in.process_total + in.mem_avail, 1536ull * VKTL_MIB) : 4608ull * VKTL_MIB;
             uint64_t target_budget = avail_budget < 4608ull * VKTL_MIB ? avail_budget : 4608ull * VKTL_MIB;
             if (in.saver_budget > target_budget) {
                 in.saver_budget = target_budget;
                 g_img_saver.budget = target_budget;
             }
-            uint64_t swap_cap_mib = swap_mib >= 800 ? 900 : swap_mib >= 400 ? 1050 : (1200 - ((swap_mib - 160) * 150) / 240);
+            uint64_t swap_cap_mib = swap_mib >= 800 ? 900 : swap_mib >= 400 ? 1050 : (swap_mib > 160 ? (1200 - ((swap_mib - 160) * 150) / 240) : 1200);
             int want_keep = frames < 300 ? 300 : frames;
+            if (evict_fix && (over_budget || swap_mib > 512 || (g_img_saver.cpu_known && anon_mib < 600))) {
+                if ((g_img_saver.cpu_known && anon_mib < 400) || swap_mib > 1536) want_keep = 45;
+                else if ((g_img_saver.cpu_known && anon_mib < 600) || swap_mib > 1024) want_keep = 90;
+                else want_keep = 120;
+                if (want_keep < VKTL_WS_FRAMES + 1) want_keep = VKTL_WS_FRAMES + 1;
+            }
             if (want_keep != frames) {
                 frames = want_keep;
                 in.recent_bytes = img_used_bytes(cur_frame, (uint64_t)frames);
@@ -3211,13 +3224,13 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
             uint64_t recalc_cap = vktl_saver_cap(&in);
             uint64_t eff_cap = swap_cap_mib * VKTL_MIB;
             if (recalc_cap && recalc_cap < eff_cap) eff_cap = recalc_cap;
-            uint64_t hard_floor = g_img_saver.keep > img_ws_bytes(cur_frame) ? g_img_saver.keep : img_ws_bytes(cur_frame);
+            uint64_t hard_floor = evict_fix ? vktl_keep_bytes(in.ws_bytes) : (g_img_saver.keep > img_ws_bytes(cur_frame) ? g_img_saver.keep : img_ws_bytes(cur_frame));
             if (eff_cap < hard_floor) eff_cap = hard_floor;
-            if (!g_img_saver.cap || eff_cap < g_img_saver.cap) g_img_saver.cap = eff_cap;
+            if (evict_fix || !g_img_saver.cap || eff_cap < g_img_saver.cap) g_img_saver.cap = eff_cap;
             if (!swap_clamped) {
                 swap_clamped = 1;
-                VLOG("RAM saver swap-pressure: swap=%llu MiB, cap=%.0f MiB, budget=%.0f MiB, keep=%d frames, avail=%.0f MiB",
-                     (unsigned long long)swap_mib, g_img_saver.cap / 1048576.0, g_img_saver.budget / 1048576.0, frames, in.mem_avail / 1048576.0);
+                VLOG("RAM saver swap-pressure: swap=%llu MiB, anon=%llu MiB, cap=%.0f MiB, budget=%.0f MiB, keep=%d frames, avail=%.0f MiB",
+                     (unsigned long long)swap_mib, (unsigned long long)anon_mib, g_img_saver.cap / 1048576.0, g_img_saver.budget / 1048576.0, frames, in.mem_avail / 1048576.0);
             }
         } else if (swap_clamped && swap_mib <= 128) {
             swap_clamped = 0;
@@ -3748,7 +3761,7 @@ static int load_drain_tick(int enabled, uint64_t now, uint64_t frame) {
 static uint64_t g_drain_mv_pass, g_drain_mv_timeout;
 static void img_drain_blocks(uint64_t cur_frame, VkCommandBuffer cb) {   // caller holds g_tmu; cb: the submission's, at its start (vka_tex_prepare), for moves
     enum { DRAIN_STEP_MB = 64, DRAIN_IDLE_WAIT = 60, DRAIN_MOVE_MAX = 128 };   // DRAIN_MOVE_MAX: images moved a pass (each one an image made, bound and copied on this thread)
-    int cap = VKA_ENV("DM_VK_IMG_DRAIN_MB", 256), mmb = cb ? VKA_ENV("DM_VK_IMG_MOVE_MB", 32) : 0; static uint64_t last;
+    int cap = VKA_ENV("DM_VK_IMG_DRAIN_MB", VKA_ENV("DM_OPT_SLAB_RECLAIM", 1) ? 128 : 256), mmb = cb ? VKA_ENV("DM_VK_IMG_MOVE_MB", 32) : 0; static uint64_t last;
     int enabled = cap > 0 && cur_frame && !VKA_ENV("DM_VK_EAGER_TEX", 0);
     // A later submission may have run before this one on another replay queue.
     // The contiguous done fence alone cannot tell whether that work is still live.
@@ -3910,7 +3923,19 @@ static void vka_tex_prune_locked(void) {
     // Spares go at once under pressure, and while Strong is out of RAM: MemAvailable can be under its reserve with PSI under the pressed threshold (e8zb, 2026-12-11: 9 small
     // spares, 87 MiB, held into the last area load, where Strong ran out of RAM at 187 MiB). Each prune frees what came back since the last, so an image evicted for a new one
     // still hands its memory on within the frame
-    vka_imem_spare_tick(g_psi.pressed || g_img_tight);
+    uint64_t slab_slack = vka_imem_slack() + vka_imem_spare_bytes();
+    int slab_drop = VKA_ENV("DM_OPT_SLAB_RECLAIM", 1) && (slab_slack > (128ull << 20) || (g_img_saver.swap >> 20) > 200);
+    vka_imem_spare_tick(g_psi.pressed || g_img_tight || slab_drop);
+    if (slab_drop) {
+        static uint64_t last_reclaim_f;
+        if (!last_reclaim_f || cur_frame - last_reclaim_f >= 30) {
+            last_reclaim_f = cur_frame;
+            int drop_all = (g_img_saver.swap >> 20) > 512 || (g_img_saver.cpu_known && (g_img_saver.anon >> 20) < 600);
+            uint64_t rf = vka_imem_reclaim_empty(drop_all);
+            if (rf) VLOGQ(tex, "slab reclaim: freed %.0f MiB of empty image blocks (drop_all=%d, swap=%llu MiB, slack_before=%.0f MiB)",
+                          rf / 1048576.0, drop_all, (unsigned long long)(g_img_saver.swap >> 20), slab_slack / 1048576.0);
+        }
+    }
     img_age_out(cur_frame);
     img_overwritten_out(cur_frame);
     int pressed = g_psi.pressed;
@@ -3981,7 +4006,7 @@ static void vka_tex_prune_locked(void) {
     // DM_VK_IMG_DIAG: what keeps each image from this pass, by the first rule that keeps it and frames since it was drawn (prune_blk_log). Since 484 (e8v, 2026-12-11:
     // 469 MiB counted evictable at death, but the light atlases a pool slot names never are)
     int once_pf = g_park_once_bytes && vktl_park_once_pressure(cfg.saver, g_img_tight, saver_due) ? park_frames() : 0;
-    uint64_t shield_win = VKTL_SHIELD_WINDOW;
+    uint64_t shield_win = (VKA_ENV("DM_OPT_SAVER_EVICT_FIX", 1) && ((g_img_saver.cpu_known && (g_img_saver.anon >> 20) < 600) || (g_img_saver.swap >> 20) > 1024)) ? 600 : VKTL_SHIELD_WINDOW;
     unsigned rc_start = g_rc.at;
     int dg = VKA_ENVF("DM_VK_IMG_DIAG", 0.0) > 0;
     if (dg) memset(g_pblk, 0, sizeof g_pblk);

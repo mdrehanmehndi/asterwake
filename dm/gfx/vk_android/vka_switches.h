@@ -32,6 +32,7 @@
     X(DM_OPT_MEMU_BAR_NARROW,    0, live, draw, "", 0, "1: narrow MEMU_SETUP/MEMU_END ALL_COMMANDS barriers in vka_memu_draw.inc to exact graphics/compute/transfer stages") \
     X(DM_OPT_MESH_PAIR,          1, live, shader, "", 0, "0: disable Alpine mesh wave64 identity-atomic pairing and half-wave broadcast rewrite") \
     X(DM_OPT_MESH_SOA_FIX,       0, live, shader, "", 0, "1: enable component-major mesh vertex order with exact arena-fit bound and rejection logging") \
+    X(DM_OPT_OVL_INDEX,          1, restart, fs, "", 0, "0: disable boot-time hash-set index of DM_ROMFS_OVERLAY paths (fall back to per-open FUSE access)") \
     X(DM_OPT_PASS_PROF,          0, live, perf, "", 0, "1: bracket render passes and compute batches every 60 frames with non-blocking vkCmdWriteTimestamp2 and log top-10 GPU ms passes") \
     X(DM_OPT_RP_END_NARROW,      0, live, draw, "", 0, "1: narrow vka_rp_end() barrier when !R.swrite (drop SHADER_WRITE src and vertex/index/indirect/uniform dst)") \
     X(DM_OPT_RP_MERGE,           0, live, draw, "", 0, "1: defer provably safe mid-pass render-pass splits (zero unsafe barrier drops)") \
@@ -40,7 +41,9 @@
     X(DM_OPT_RT_ALIAS,           0, restart, mem, "", 0, "1: alias overlapping GPU-only non-block_pair slab RTs onto shared VkDeviceMemory via NVN2 (pool, pgen, offset_range)") \
     X(DM_OPT_RT_DUMP,            0, live, perf, "", 0, "1: one-shot render-graph & pool_va RT lifetime dump on the first frame after frame 900 with >=15 render passes") \
     X(DM_OPT_PREPARE_GUARD,      1, live, pso, "", 0, "0: disable Alpine 180s prepare stall guard and 600s single-thread cap") \
+    X(DM_OPT_SAVER_EVICT_FIX,    1, live, tex, "", 0, "0: disable adaptive RAM saver keep-window drop when total > budget or anon < 600 MiB") \
     X(DM_OPT_SHADER_GC_30S,      1, live, shader, "", 0, "0: disable Swap2-Native mallopt purge after >=64 dropped shader modules") \
+    X(DM_OPT_SLAB_RECLAIM,       1, live, mem, "", 0, "0: disable freeing empty/spare image blocks when free-in-blocks > 128 MiB or under swap pressure") \
     X(DM_OPT_SUBMIT_COALESCE,    0, live, sync, "", 0, "1: coalesce consecutive NVN command submissions with no intervening fence/sync/readback/present and raise default chunk cap") \
     X(DM_OPT_SWAP_EVICT,         1, live, tex, "", 0, "0: disable Swap2-Native major-fault PSI fallback and Alpine fast low-RAM eviction budgets") \
     X(DM_OPT_ZCLEAR_DRAW,        0, live, draw, "", 0, "1: clear large light depth passes (>=1024x1024, <128 draws) via draw instead of loadOp CLEAR (2: always, for testing)") \
@@ -503,7 +506,7 @@
     X(DM_VK_SCRATCH_KEEP_MS,     2000.0, live, mem, "", 0, "=<ms>: idle staging blocks are kept up to the peak in use over that span (at least 64 MiB); 0: only the 64 MiB, as through 1.0.8") \
     X(DM_VK_SCRATCH_IDLE_MB,       -1, live, mem, "", 0, "=<MiB>: cap retired staging blocks under memory pressure with RAM saver Strong. Ready blocks are separate. -1 keeps the usual limit") \
     X(DM_VK_SCRATCH_READY,       2, live, mem, "", 0, "=<n>: 16 MiB staging blocks a helper (vk-stage) makes and maps ahead, taken when no idle block fits; 0: none") \
-    X(DM_VK_SCRATCH_SMALL,       1, live, mem, "", 0, "1: with RAM saver Strong start a submission or upload batch with 4 MiB of staging if its first request is at most 1 MiB; 0: keep the 16 MiB size") \
+    X(DM_VK_SCRATCH_SMALL,       1, live, mem, "", 0, "1: with RAM saver On or Strong start a submission or upload batch with 4 MiB of staging if its first request is at most 1 MiB, 0 keeps the 16 MiB size") \
     X(DM_VK_SET_NULLS,           0, restart, draw, "", 0, "1: writes null descriptors into descriptor sets written with vkUpdateDescriptorSets as before; by default an...") \
     X(DM_VK_SHADER_STATS,        0, live, shader, "1", 0, "1: counts draws and vertices per vertex / pixel / geometry shader set and logs the top 14 every 2 s as shader...") \
     X(DM_VK_SHARED_SPILL_MB,     16, live, draw, "", 0, "=<MiB>: the shared memory spill buffer of compute programs over the device's shared memory (vka_draw.c...") \
@@ -530,6 +533,7 @@
     X(DM_VK_SUBGROUP_GS,         V.driver_id != VK_DRIVER_ID_MESA_TURNIP, restart, shader, "", 0, "0 / 1: 0: the geometry stage runs one-lane subgroups; 1: as the device reports; default 0 on Turnip (which...") \
     X(DM_VK_SUBGROUP_PIN,        1, restart, shader, "", 0, "=<stage mask>: the stages (VkShaderStageFlags) whose subgroup size is pinned to the shader library's; 0 none") \
     X(DM_VK_SUP_DIAG,            0, live, tex, "", 1, "1: log supersede coverage, and the writers of images sampled again before a redraw") \
+    X(DM_VK_SWAP_IMAGES,         0, restart, present, "", 0, "=<n>: override swapchain minImageCount (2..4); 0 keeps default (max(minImageCount, 3))") \
     X(DM_VK_SWAP_RB,             VKS_AT_USE, env, present, "", 0, "=<n>: the present's red/blue swap (vka_present.c vka_swap_rb; default the profile's DM_GAME_SWAP_RB, else 0)") \
     X(DM_VK_SYNCLOG,             0, live, sync, "64", 0, "=<n>: logs the game's next n waits together with each submission's recording and queueing times and timestamp...") \
     X(DM_VK_TAKEOVER_LOG,        64, live, tex, "64", 1, "=<n> (default 64, so on in play): lines for each texture that takes over a GPU-drawn image") \

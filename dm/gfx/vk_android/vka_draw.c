@@ -1407,8 +1407,9 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
                     need_bar = 1;
                     VkAttachmentLoadOp lop = i < 8 ? ca[i].loadOp : da.loadOp;
                     if (lop == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                        vka_rta_ban_shape(im->w, im->h, (uint32_t)im->f.vk);
                         if (g_rta_load_warn++ < 12)
-                            VLOG("[rtalias] WARN load-after-switch: s%llu slot=%u (%ux%u f%d)", (unsigned long long)im->serial, im->m.rta_slot, im->w, im->h, im->f.vk);
+                            VLOG("[rtalias] WARN load-after-switch: s%llu slot=%u (%ux%u f%d) [banned shape]", (unsigned long long)im->serial, im->m.rta_slot, im->w, im->h, im->f.vk);
                     } else {
                         VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
                             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,

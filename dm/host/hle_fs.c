@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <stdio.h>
+#include <time.h>
 #include <stdatomic.h>
 #include "romfs_image.h"
 #include "nup_image.h"
@@ -51,6 +52,7 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 #define FH_IN(h) ((uint64_t)(h) >> 4)
 typedef struct {
     char name[32]; char dir[1024]; char overlay[4096]; char commit[1024];
+    void *ovl_idx;                   // boot-time hash set of normalized relative overlay paths (DM_OPT_OVL_INDEX)
     romfs_img *img;                  // non-NULL: dir is a RomFS image file
     int ro;
     dev_t archive_dev;
@@ -257,6 +259,7 @@ static const char *fwd_slashes(const char *p, char *buf, size_t n) {
 }
 static int norm_rest(const char *rest, char *out, size_t n);
 static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n);
+static void *ovl_idx_build(const char *overlay);
 // A path on an image mount: returns 1 with the mount in *mi and the entry in *k (-1 with errno set when there is none); 0 for a path on any other mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
 static int img_path(const char *p, int *mi, int64_t *k) {
     PATH_LOCK(); char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = p ? strchr(p, ':') : NULL; if (!c) return 0;
@@ -313,8 +316,10 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn, int s
     g_mnt[s].txn_root = -1; g_mnt[s].save = txn; g_mnt[s].aoc = 0; g_mnt[s].released = 0;
     atomic_store(&g_mnt[s].poison, 0);
     atomic_store(&g_mnt[s].first_write_ns, 0);
-    if (!strcmp(name, "rom") && getenv("DM_ROMFS_OVERLAY"))
+    if (!strcmp(name, "rom") && getenv("DM_ROMFS_OVERLAY")) {
         strlcpy(g_mnt[s].overlay, getenv("DM_ROMFS_OVERLAY"), sizeof g_mnt[0].overlay);
+        if (!g_mnt[s].ovl_idx) g_mnt[s].ovl_idx = ovl_idx_build(g_mnt[s].overlay);
+    }
     // The transaction directory cannot be set up (leftovers cannot be cleared / clone failed, which really happens on a full disk): do not exit; mount the committed directory read-only -- saves still read, every write fails, commits are no-ops, the committed version is untouched, and the front end is told
     // (each of these three failures used to call die: with the phone's storage full the game exited as soon as it mounted its saves)
     int txn_err = 0, k = 0;
@@ -514,7 +519,139 @@ static int root_path(const char *root, const char *rest, char *out, size_t n) {
     }
     return 1;
 }
+typedef struct {
+    char **keys;
+    uint64_t *hashes;
+    size_t cap, count, files, dirs;
+} ovl_set;
+
+static uint64_t ovl_fnv1a_lower(const char *s, size_t len) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') c += 32;
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return h ? h : 1;
+}
+
+static int ovl_eq_lower(const char *a, const char *b, size_t blen) {
+    for (size_t i = 0; i < blen; i++) {
+        unsigned char ca = (unsigned char)a[i], cb = (unsigned char)b[i];
+        if (!ca) return 0;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return 0;
+    }
+    return a[blen] == 0;
+}
+
+static int ovl_grow(ovl_set *st) {
+    size_t ncap = st->cap ? st->cap * 2 : 1024;
+    char **nk = calloc(ncap, sizeof(char *));
+    uint64_t *nh = calloc(ncap, sizeof(uint64_t));
+    if (!nk || !nh) { free(nk); free(nh); return 0; }
+    size_t mask = ncap - 1;
+    for (size_t i = 0; i < st->cap; i++) {
+        if (!st->hashes[i]) continue;
+        size_t j = (size_t)(st->hashes[i] & mask);
+        while (nh[j]) j = (j + 1) & mask;
+        nh[j] = st->hashes[i];
+        nk[j] = st->keys[i];
+    }
+    free(st->keys); free(st->hashes);
+    st->keys = nk; st->hashes = nh; st->cap = ncap;
+    return 1;
+}
+
+static void ovl_insert(ovl_set *st, const char *rel, int is_dir) {
+    while (*rel == '/') rel++;
+    size_t len = strlen(rel);
+    while (len > 0 && rel[len - 1] == '/') len--;
+    if (!len) return;
+    if (st->count * 10 >= st->cap * 7 && !ovl_grow(st)) return;
+    uint64_t h = ovl_fnv1a_lower(rel, len);
+    size_t mask = st->cap - 1, j = (size_t)(h & mask);
+    while (st->hashes[j]) {
+        if (st->hashes[j] == h && ovl_eq_lower(st->keys[j], rel, len)) return;
+        j = (j + 1) & mask;
+    }
+    char *cp = malloc(len + 1);
+    if (!cp) return;
+    memcpy(cp, rel, len); cp[len] = 0;
+    st->keys[j] = cp; st->hashes[j] = h; st->count++;
+    if (is_dir) st->dirs++; else st->files++;
+}
+
+static void ovl_walk(ovl_set *st, const char *root, const char *rel, int depth) {
+    if (depth > 24) return;
+    char dirp[1024];
+    if (rel[0]) snprintf(dirp, sizeof dirp, "%s/%s", root, rel);
+    else strlcpy(dirp, root, sizeof dirp);
+    DIR *d = opendir(dirp);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.' && (!de->d_name[1] || (de->d_name[1] == '.' && !de->d_name[2]))) continue;
+        char nrel[1024];
+        if (rel[0]) snprintf(nrel, sizeof nrel, "%s/%s", rel, de->d_name);
+        else strlcpy(nrel, de->d_name, sizeof nrel);
+        int is_dir = de->d_type == DT_DIR;
+        if (de->d_type == DT_UNKNOWN) {
+            char full[1024]; struct stat s;
+            snprintf(full, sizeof full, "%s/%s", root, nrel);
+            is_dir = !stat(full, &s) && S_ISDIR(s.st_mode);
+        }
+        ovl_insert(st, nrel, is_dir);
+        if (is_dir) ovl_walk(st, root, nrel, depth + 1);
+    }
+    closedir(d);
+}
+
+static void *ovl_idx_build(const char *overlay) {
+    const char *env = getenv("DM_OPT_OVL_INDEX");
+    if (env && !atoi(env)) return NULL;
+    ovl_set *st = calloc(1, sizeof *st);
+    if (!st) return NULL;
+    char *roots = strdup(overlay);
+    if (!roots) { free(st); return NULL; }
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    char *save = NULL;
+    for (char *r = strtok_r(roots, ":", &save); r; r = strtok_r(NULL, ":", &save)) {
+        if (!*r) continue;
+        ovl_walk(st, r, "", 0);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    free(roots);
+    double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+    LOGQ(fs, "fs overlay index: %zu entries (%zu files, %zu dirs) in %.1f ms (DM_OPT_OVL_INDEX=1)", st->count, st->files, st->dirs, ms);
+    return st;
+}
+
+static int ovl_idx_has(const void *ptr, const char *rest) {
+    const ovl_set *st = (const ovl_set *)ptr;
+    if (!st || !st->cap) return 0;
+    if (strstr(rest, "//") || strstr(rest, "/.")) return 1;   // fall back to full path walk for non-canonical paths
+    while (*rest == '/') rest++;
+    size_t len = strlen(rest);
+    while (len > 0 && rest[len - 1] == '/') len--;
+    if (!len) return 1;
+    uint64_t h = ovl_fnv1a_lower(rest, len);
+    size_t mask = st->cap - 1, j = (size_t)(h & mask);
+    while (st->hashes[j]) {
+        if (st->hashes[j] == h && ovl_eq_lower(st->keys[j], rest, len)) return 1;
+        j = (j + 1) & mask;
+    }
+    return 0;
+}
+
 static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n) {
+    if (m->ovl_idx && !ovl_idx_has(m->ovl_idx, rest)) {
+        if (!m->img && root_path(m->dir, rest, out, n) && !access(out, F_OK)) return 1;
+        errno = ENOENT; return 0;
+    }
     char *roots = strdup(m->overlay);
     if (!roots) die("rom overlay path allocation failed");
     char *save = NULL;

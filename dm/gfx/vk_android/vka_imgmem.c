@@ -448,6 +448,56 @@ int vka_imem_rt_alias_switch(uint16_t rta_slot, uint64_t serial) {
     return sw;
 }
 
+enum { RTA_BAN_MAX = 64 };
+static struct { uint32_t w, h, f; } g_rta_ban[RTA_BAN_MAX];
+static int g_rta_nban;
+
+void vka_rta_ban_shape(uint32_t w, uint32_t h, uint32_t vkfmt) {
+    pthread_mutex_lock(&g_imu);
+    for (int i = 0; i < g_rta_nban; i++)
+        if (g_rta_ban[i].w == w && g_rta_ban[i].h == h && g_rta_ban[i].f == vkfmt) { pthread_mutex_unlock(&g_imu); return; }
+    if (g_rta_nban < RTA_BAN_MAX) {
+        g_rta_ban[g_rta_nban].w = w; g_rta_ban[g_rta_nban].h = h; g_rta_ban[g_rta_nban].f = vkfmt;
+        g_rta_nban++;
+        VLOG("[rtalias] banned shape %ux%u f%u (LOAD_OP_LOAD after alias switch)", w, h, vkfmt);
+    }
+    pthread_mutex_unlock(&g_imu);
+}
+
+int vka_rta_is_banned(uint32_t w, uint32_t h, uint32_t vkfmt) {
+    if (w == 640 && h == 360 && vkfmt == (uint32_t)VK_FORMAT_R16G16B16A16_SFLOAT) return 1;
+    pthread_mutex_lock(&g_imu);
+    int hit = 0;
+    for (int i = 0; i < g_rta_nban; i++)
+        if (g_rta_ban[i].w == w && g_rta_ban[i].h == h && g_rta_ban[i].f == vkfmt) { hit = 1; break; }
+    pthread_mutex_unlock(&g_imu);
+    return hit;
+}
+
+uint64_t vka_imem_reclaim_empty(int drop_all) {
+    iblock *gone = NULL;
+    int keep = drop_all ? 0 : 1;
+    pthread_mutex_lock(&g_imu);
+    for (int t = 0; t < VK_MAX_MEMORY_TYPES; t++) {
+        iblock **p = &g_blocks[t];
+        while (*p) {
+            iblock *b = *p;
+            if (vke_empty(&b->free) && !b->runs) {
+                if (keep > 0) { keep--; p = &b->next; continue; }
+                *p = b->next;
+                S.blocks--; S.freed++;
+                b->next = gone; gone = b;
+            } else {
+                p = &b->next;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_imu);
+    uint64_t freed = 0;
+    while (gone) { iblock *x = gone; gone = gone->next; block_release(x); freed += BLOCK; }
+    return freed;
+}
+
 void vka_imem_rt_alias_stats(uint64_t *n_alias, uint64_t *saved_b, uint64_t *n_groups) {
     pthread_mutex_lock(&g_imu);
     if (n_alias) *n_alias = g_rta_aliased;

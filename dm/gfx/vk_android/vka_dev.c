@@ -1348,7 +1348,7 @@ static inline __attribute__((always_inline)) int scratch_span(VkDeviceSize n, Vk
         // Best fit among the idle blocks (a 144 MiB block kept for a 1 KB request stays alive), then the idle ones beyond the budget freed, then a ready block (above)
         uint64_t done = vka_done(), udone = up_done(); sblk **best = NULL;
         int saver = VKA_ENV("DM_VK_RAM_SAVER", 0);
-        VkDeviceSize bytes = vkhw_block_bytes(saver, !b && saver >= 2 && VKA_ENV("DM_VK_SCRATCH_SMALL", 1), n);
+        VkDeviceSize bytes = vkhw_block_bytes(saver, !b && VKA_ENV("DM_VK_SCRATCH_SMALL", 1), n);
         // Match the block class, so a tiny submission cannot pin a warm 16 MiB block or a large one drain the small pool.
         VkDeviceSize cap = bytes < (16u << 20) || (bytes == (16u << 20) && keep_ms() > 0) ? bytes : (VkDeviceSize)-1;
         for (sblk **pp = &g_busy; *pp; pp = &(*pp)->next) if ((*pp)->size >= bytes && (*pp)->size <= cap && (!indices || (*pp)->indices) && sblk_idle(*pp, done, udone) && (!best || (*pp)->size < (*best)->size)) best = pp;

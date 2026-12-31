@@ -336,6 +336,9 @@ VkResult vka_imem_bind_zero(VkImage img, uint32_t type, const VkMemoryRequiremen
 VkResult vka_imem_bind_rt_alias(VkImage img, uint32_t type, const VkMemoryRequirements *mr, const void *pool, uint64_t pgen, uint64_t off_lo, uint64_t off_hi, vka_imem *m, int *aliased, int *fresh);
 int vka_imem_rt_alias_switch(uint16_t rta_slot, uint64_t serial);
 void vka_imem_rt_alias_stats(uint64_t *n_alias, uint64_t *saved_b, uint64_t *n_groups);
+void vka_rta_ban_shape(uint32_t w, uint32_t h, uint32_t vkfmt);
+int vka_rta_is_banned(uint32_t w, uint32_t h, uint32_t vkfmt);
+uint64_t vka_imem_reclaim_empty(int drop_all);   // frees completely empty blocks (keeping 1 warm spare unless drop_all)
 uint64_t vka_imem_zbytes(void); uint64_t vka_imem_zbytes_nolock(void);   // bytes of the zero-shared allocations
 void vka_imem_zowned(void);   // a zero-shared image got memory of its own (vka_tex.c img_own): counted for the stats line
 void vka_imem_free(vka_imem *m);   // after vkDestroyImage, once the GPU is done with the image

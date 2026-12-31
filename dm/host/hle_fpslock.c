@@ -833,7 +833,16 @@ static int limit_raw(void) {
 // before (a step of 4 vsyncs is not one the games' own logic uses). 0 = no limit, or no frame step. A framework's step count (a profile's fps_steps row, steps_tick) holds the limit the
 // same way: its steps a frame and its present interval are the limit's vsyncs
 static int limit_step(int l) { return l >= 60 ? 60 : l >= 30 ? 30 : l >= 20 ? 20 : 0; }
-int dm_fps_limit_step(void) { return dm_fps_state || steps_row() ? limit_step(limit_raw()) : 0; }
+static int limit_exact_unlocked(int l) {
+    if (!l || l >= 60 || 60 % l == 0) return 0;
+    const char *u = getenv("DM_OOT_FPS_UNLOCK");
+    return u && atoi(u) > 0;
+}
+int dm_fps_limit_step(void) {
+    int l = limit_raw();
+    if (limit_exact_unlocked(l)) return 0;   // exact pacing (e.g. 40/45 fps) via fps_limit_wait()
+    return dm_fps_state || steps_row() ? limit_step(l) : 0;
+}
 // The frame step's cap in the state page (+0, float; 0 = the stubs run the game's own logic): the frame rate cap (fps_target, the in-game panel's cap) and the frame limit's
 // step, whichever is lower. The stubs know 30 and 60 (several compare with 30.0): a 20 fps limit writes 30 there, and hle_nvn.c fps_step_cap takes the 20 from dm_fps_limit_step
 void dm_fps_step_fold(void) {
