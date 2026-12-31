@@ -1432,6 +1432,7 @@ static void *opt_main(void *a) {
     return NULL;
 }
 static void opt_queue(gval *g, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k) {
+    if (!VKA_ENV("DM_VK_PSOPT", 1)) return;
     static int ok;
     opt_job *j = malloc(sizeof *j); if (!j) return;
     j->next = NULL; j->g = g; memcpy(j->sh, sh, sizeof j->sh); j->lay = *lay; j->k = *k;
