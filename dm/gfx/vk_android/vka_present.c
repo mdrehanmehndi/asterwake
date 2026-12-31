@@ -943,7 +943,7 @@ static int swap_create(void) {
     if (V.display_timing && vk.vkGetRefreshCycleDurationGOOGLE) { VkRefreshCycleDurationGOOGLE rc; if (!vk.vkGetRefreshCycleDurationGOOGLE(V.dev, sw, &rc)) g_refresh_ns = rc.refreshDuration; }
     g_last_desired = 0; g_recreate = 0;
     g_refresh_n = 0;
-    VLOGQ(present, "swapchain %ux%u, %u images, format %d, FIFO, transform %#x (surface %#x%s), refresh %.2f Hz%s", ext.width, ext.height, g_nimg, pick.format, pre, caps.currentTransform,
+    VLOG("swapchain %ux%u, %u images (req %d, min %u, max %u), format %d, FIFO, transform %#x (surface %#x%s), refresh %.2f Hz%s", ext.width, ext.height, g_nimg, sw_n, caps.minImageCount, caps.maxImageCount, pick.format, pre, caps.currentTransform,
          rot_rotates(pre) ? ": pre-rotated" : rot_rotates(caps.currentTransform) ? ": the compositor rotates" : "", g_refresh_ns ? 1e9 / g_refresh_ns : 0.0,
          V.display_timing ? ", display timing" : "");
     return 1;
@@ -1277,6 +1277,7 @@ static int present_one(const pq_item *it, int generated) {
         if (g_refresh_ns && (period > g_refresh_ns * 3 / 2 || g_fg_on)) {   // hold each image for its present period: the panel refreshes faster than the game presents
             uint64_t now = now_ns(); want = g_last_desired ? g_last_desired + period : now;
             if (want < now) want = now;
+            if (!g_fg_on && want > now + period && VKA_ENV("DM_OPT_PRESENT_CLAMP", 1)) want = now + period;
             // A game frame's first image at most one hold from now (DM_LSFG_PACE_GAME, live, on), still a refresh after the image before: each time chained on the one before,
             // a chain running ahead of the clock was never pulled back, and every image of every later frame waited that much longer. (Timing it from when the GPU will have
             // made the images, learned from the shown times, fed on itself: a late present thread learned a longer delay, 26 images a second or 180 ms on Orbitals)
