@@ -175,9 +175,12 @@ typedef struct {
 typedef struct {
     uint32_t w, h, draws;
     uint8_t classic, natt, nread, has_depth;
+    const char *end_why;
     rtd_att att[RTD_MAX_ATT];
     int16_t reads[RTD_MAX_READ];
 } rtd_pass;
+static const char *g_rp_end_why = "other";
+static inline void rtd_set_why(const char *w) { g_rp_end_why = w; }
 static int g_rtd_state; /* 0 idle/wait arm file, 1 recording, 2 done (zero cost) */
 static int g_rtd_open = -1;
 static uint64_t g_rtd_frame, g_rtd_last_poll;
@@ -257,7 +260,25 @@ static void rtd_flush(void) {
                 n += (size_t)snprintf(buf + n, sizeof buf - n, "%ss%llu", i ? "," : "", (unsigned long long)g_rtd_rt[rp->reads[i]].serial);
             if (n < sizeof buf) snprintf(buf + n, sizeof buf - n, "]");
         }
+        if (VKA_ENV("DM_OPT_RP_SPLIT_LOG", 0) && rp->end_why && n < sizeof buf)
+            snprintf(buf + n, sizeof buf - n, " end=%s", rp->end_why);
         VLOG("%s", buf);
+    }
+    if (VKA_ENV("DM_OPT_RP_SPLIT_LOG", 0)) {
+        const char *keys[12]; int cnts[12]; int nk = 0;
+        for (int p = 0; p < g_rtd_np; p++) {
+            const char *w = g_rtd_p[p].end_why ? g_rtd_p[p].end_why : "other";
+            int k = 0; while (k < nk && strcmp(keys[k], w)) k++;
+            if (k == nk && nk < 12) { keys[nk] = w; cnts[nk] = 0; nk++; }
+            if (k < nk) cnts[k]++;
+        }
+        char sb[384]; size_t sn = (size_t)snprintf(sb, sizeof sb, "[rpsplit] SUMMARY (frame %llu, %d passes):", (unsigned long long)g_rtd_frame, g_rtd_np);
+        for (int k = 0; k < nk && sn < sizeof sb; k++)
+            sn += (size_t)snprintf(sb + sn, sizeof sb - sn, " %s=%d", keys[k], cnts[k]);
+        VLOG("%s", sb);
+        if (VKA_ENV("DM_OPT_RP_MERGE", 0)) {
+            static int told; if (!told++) VLOG("[rpmerge] DM_OPT_RP_MERGE=1 active (zero unsafe barrier drops; awaiting live [rpsplit] proof)");
+        }
     }
     uint64_t total_b = 0, ded_b = 0, slab_b = 0, trans_b = 0, ov_b = 0;
     int ded_n = 0, slab_n = 0, trans_n = 0, ov_pairs = 0;
@@ -914,6 +935,9 @@ void vka_rp_end(void) {
     g_zlog_pass = 0;
     vka_oq_pass_end();   // an occlusion query active in the pass ends inside it
     if (R.classic) vk.vkCmdEndRenderPass(g_cb); else vk.vkCmdEndRendering(g_cb);
+    if (g_rtd_state == 1 && g_rtd_open >= 0 && g_rtd_open < RTD_MAX_PASS)
+        g_rtd_p[g_rtd_open].end_why = g_rp_end_why;
+    g_rp_end_why = "other";
     rtd_pass_end();
     pp_end(g_cb);
     vka_barrier_narrow(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
@@ -1045,7 +1069,7 @@ static void pass_redrawn(vka_img *const *im, int n) {
 }
 // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
 static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d, int capture) {
-    if (R.on) { if (!g_pass_keep || (rt_same(rt, has_rt, &R.rt, R.has_rt) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; vka_rp_end(); }   // a new SET_RT of other targets ends the pass at its first draw (exec does not)   // a new SET_RT of other targets ends the pass at its first draw (exec does not)
+    if (R.on) { if (!g_pass_keep || (rt_same(rt, has_rt, &R.rt, R.has_rt) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; rtd_set_why(rt_same(rt, has_rt, &R.rt, R.has_rt) ? "area_cut" : "rt_change"); vka_rp_end(); }   // a new SET_RT of other targets ends the pass at its first draw (exec does not)   // a new SET_RT of other targets ends the pass at its first draw (exec does not)
     if (vka_ind_split()) { void vka_part_split(void); vka_part_split(); }   // DM_VK_IND_PEEK=4: the work before this pass in a part of its own (ind_peek)
     if (PC.n && !rt_same(rt, has_rt, &PC.rt, 1)) pc_flush();                             // clears of other targets: done before
     VkRenderingAttachmentInfo ca[8], da = {0}, sa; uint32_t w = UINT32_MAX, h = UINT32_MAX, layers = UINT32_MAX, samples = 0;
@@ -1220,7 +1244,39 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         if ((!(sel & 1) || cur != last) && (!(sel & 2) || dp->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) && (!(sel & 4) || lastw >= 8192)) vka_xp_ts(g_cb, 4);
         last = cur; lastw = w;
     }
-    if (!R.classic) vk.vkCmdBeginRendering(g_cb, &ri);
+    if (!R.classic) {
+        if (VKA_ENV("DM_OPT_RT_ALIAS", 0)) {
+            static int g_rta_load_warn;
+            int need_bar = 0;
+            for (int i = 0; i < 9; i++) {
+                vka_img *im = s_im[i];
+                if (!im || !im->m.rta_slot) continue;
+                if (vka_imem_rt_alias_switch(im->m.rta_slot, im->serial)) {
+                    need_bar = 1;
+                    VkAttachmentLoadOp lop = i < 8 ? ca[i].loadOp : da.loadOp;
+                    if (lop == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                        if (g_rta_load_warn++ < 12)
+                            VLOG("[rtalias] WARN load-after-switch: s%llu slot=%u (%ux%u f%d)", (unsigned long long)im->serial, im->m.rta_slot, im->w, im->h, im->f.vk);
+                    } else {
+                        VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL,
+                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                            VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+                            VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, im->img,
+                            {im->aspect, 0, im->levels, 0, im->layers}};
+                        vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 0, NULL, 0, NULL, 1, &ib);
+                    }
+                }
+            }
+            if (need_bar) {
+                VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+                    VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                    VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+                vk.vkCmdPipelineBarrier(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+            }
+        }
+        vk.vkCmdBeginRendering(g_cb, &ri);
+    }
     rtd_pass_begin(R.classic, aw, ah, n, s_im, ca, dp ? dp : sp);
     R.on = 1; vka_n_rp++; if (g_dyn_filter == 2) vka_dyn_invalidate();   // DM_VK_DYN_FILTER=2: the dynamic state set again at each pass (bisect)
     g_zdir = 0;
@@ -1300,7 +1356,7 @@ int vka_rp_split_ok(const p_set_rt *rt, int has_rt) { return R.on ? !rt_same(rt,
 void vka_draw_cb_switch(VkCommandBuffer cb) { g_cb = cb; vka_dyn_invalidate(); }   // the submission goes on in another command buffer (vka_exec.c chunk): its bound state is gone
 // Before a clear of these targets records anything (vka_tex_get may record a first upload): a pass over other targets ends, pending clears of other targets are done
 void vka_rp_prep_clear(const p_set_rt *rt, int has_rt) {
-    if (R.on) { if (!rt_same(rt, has_rt, &R.rt, R.has_rt)) vka_rp_end(); }
+    if (R.on) { if (!rt_same(rt, has_rt, &R.rt, R.has_rt)) { rtd_set_why("prep_clear"); vka_rp_end(); } }
     else if (PC.n && !rt_same(rt, has_rt, &PC.rt, 1)) pc_flush();
 }
 // A clear of one of the bound targets (colour index ci, or depth / stencil when ci < 0) inside the render pass: an open pass over the same targets takes it as
@@ -3416,7 +3472,7 @@ static void rd_touch(void) {
 static void rd_run(const vka_dstate *d) {
     int rd = d->rast_discard;
     if (rd != g_rd_prev && VKA_ENV("DM_VK_RD_SPLIT", 0)) {
-        inst_close(); vka_rp_end();
+        inst_close(); rtd_set_why("rd_split"); vka_rp_end();
         if (rd && (++g_rd_runs == 1 || g_rd_runs % 4096 == 0)) VLOG("rasterizer-discard runs in passes of their own: %llu runs, %llu buffer reads at their ends", (unsigned long long)g_rd_runs, (unsigned long long)g_rd_reads);
     }
     if (rd) {
@@ -3428,7 +3484,7 @@ static void rd_run(const vka_dstate *d) {
 // The attachmentless capture pass must end even if its pipeline or bindings fail.
 static void tf_close(int *capture) {
     if (*capture) {
-        vka_rp_end();
+        rtd_set_why("tf_close"); vka_rp_end();
         if (*capture < 0) vka_tf_gather();   // only once the draw that produced the scratch records was actually recorded
     }
 }
@@ -3452,7 +3508,7 @@ static int facility_lighting_snapshot(const vka_shader *fs, lighting_snapshot *s
             return 0;
         }
         inst_close();
-        vka_rp_end();   // flush the current pass and any deferred writes before reading guest memory
+        rtd_set_why("lighting_snap"); vka_rp_end();   // flush the current pass and any deferred writes before reading guest memory
         vka_barrier(g_cb);
         VkBufferCopy region = {source.offset, copy.off, source.range};
         vk.vkCmdCopyBuffer(g_cb, source.buffer, copy.buf, 1, &region);
@@ -3669,7 +3725,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             if (make_images(d, sh, 1)) {
                 mi_m.valid = 0;
                 int group = VKA_ENV("DM_VK_AHEAD_GROUP", 1) && ahead_images(sh);
-                vka_rp_end(); make_images(d, sh, 0);
+                rtd_set_why("make_images"); vka_rp_end(); make_images(d, sh, 0);
                 if (group) vka_tex_ahead_end();
                 tgen = vka_tex_gen();
             } else {
@@ -3679,21 +3735,21 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             }
         }
     }
-    if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
-    if (R.on && UB.n && ub_hazard(d, sh, mesh, dw, di)) vka_rp_end();
+    if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; rtd_set_why("bar_hazard"); vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
+    if (R.on && UB.n && ub_hazard(d, sh, mesh, dw, di)) { rtd_set_why("ub_hazard"); vka_rp_end(); }
     if (R.on && (R.df || R.sf) && rt_same(rt, has_rt, &R.rt, R.has_rt)) {   // SetRenderTargets of the same targets between a depth write and sampling depth (or sampling depth then writing it)
         int ds = (R.rt_cont || !R.dread) ? depth_sampled(sh, d) : 0;
         int hd_ = R.df != VK_FORMAT_UNDEFINED, hs_ = R.sf != VK_FORMAT_UNDEFINED;
         int dw_ = !d->rast_discard && ((hd_ && d->ds.dt && d->ds.dw) || (hs_ && d->ds.st && (d->st_wmask[0] || d->st_wmask[1])));
         int dread_keep = VKA_ENV("DM_VK_DREAD_KEEP", 1);   // 7564c795/7cae4e75: keep pass open across depth sample+write
         int keep_ = dread_keep >= 2 || (dread_keep == 1 && !R.rt_cont);
-        if (ds && R.rt_cont) vka_rp_end();
-        else if (dw_ && R.dread && !keep_) vka_rp_end();
+        if (ds && R.rt_cont) { rtd_set_why("dread_sample_cont"); vka_rp_end(); }
+        else if (dw_ && R.dread && !keep_) { rtd_set_why("dread_write"); vka_rp_end(); }
         else if (ds) R.dread = 1;
     }
     uint64_t tstats = 0;   // DM_VK_TEX_STATS: this draw's fragment shader, its inputs' level 0 scanned and logged
     if (sh[1] && !d->rast_discard && ((vka_nan_on() >= 2 && vka_nan_probe(sh[1]->key)) || (vka_texstats_probe(sh[1]->key) && (tstats = sh[1]->key)))) {   // DM_VK_NANSCAN_FS: this draw's sampled textures, scanned before it
-        vka_rp_end();   // the probe can be the first use of a texture whose blocks were just rendered
+        rtd_set_why("nan_probe"); vka_rp_end();   // the probe can be the first use of a texture whose blocks were just rendered
         char why[8]; int n = draw_walk(d, 1, sh[1]->e, sh[1]->b, sh[1]->lib->h->ssbo_align, 0, rd_cb, NULL, g_res, 512, NULL, why, sizeof why), m = 0;
         static vka_img *ims[64]; static int bs[64], ts[64];
         for (int i = 0; i < n && m < 64; i++) if (g_res[i].what == VKA_R_TEX && g_res[i].tid) {

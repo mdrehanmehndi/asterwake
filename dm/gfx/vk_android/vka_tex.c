@@ -1033,6 +1033,12 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
                                                                     vkz_max(f->kind >= 3, V.driver_id == VK_DRIVER_ID_MESA_TURNIP, (int64_t)VKA_ENVF("DM_VK_ZSHARE_MAX_MB", -1.0)), res, im->samples, is3d, compressed(f),
                                                                     (d->flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY)) != 0);
     if (zs) fl |= VK_IMAGE_CREATE_ALIAS_BIT;
+    int rta_ok = !zs && !res && !is3d && !is1d && !compressed(f) && im->samples == 1 && im->levels == 1 && im->layers == 1
+                 && (u & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                 && !(u & VK_IMAGE_USAGE_STORAGE_BIT)
+                 && t->pool && im->pgen && t->mem && t->L.size > 0 && t->L.size <= (4ull << 20)
+                 && VKA_ENV("DM_OPT_RT_ALIAS", 0) != 0;
+    if (rta_ok) fl |= VK_IMAGE_CREATE_ALIAS_BIT;
     VkImageType it = is3d ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
     VkImageFormatProperties ip;
     for (int k = 0; k < 3 && vk.vkGetPhysicalDeviceImageFormatProperties(V.pd, f->vk, it, VK_IMAGE_TILING_OPTIMAL, u, fl, &ip); k++)
@@ -1064,6 +1070,13 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
         if ((r = vka_imem_bind_zero(im->img, mt, &mr, &k, (uint32_t)sizeof k, &im->m, &fresh))) zs = 0;   // (refused: the image's own memory, as before)
         else if (!im->m.z) zs = 0;   // (the table had no room: the allocation is its own)
     } else zs = 0;
+    int rta_hit = 0, rta_fresh = 0;
+    if (rta_ok && !im->m.dm && mt != UINT32_MAX) {
+        uint64_t va0 = (uint64_t)(uintptr_t)t->mem;
+        if (vka_imem_bind_rt_alias(im->img, mt, &mr, t->pool, im->pgen, va0, va0 + t->L.size, &im->m, &rta_hit, &rta_fresh)) {
+            rta_ok = 0; rta_hit = 0; rta_fresh = 0;
+        }
+    }
     if (!im->m.dm && (r = vka_imem_bind_kind(im->img, mt, &mr, g_imkind, &im->m))) {   // a run of a shared block, or a dedicated allocation (vka_imgmem.c)
         VRED("texture serial %llu: %llu bytes of image memory not allocated (%d; %.0f MiB in %d images, %llu image allocations, at most %u allocations)", (unsigned long long)t->serial,
              (unsigned long long)mr.size, r, g_img_bytes / 1048576.0, g_nlive, (unsigned long long)vka_imem_allocations(), V.props.limits.maxMemoryAllocationCount);
@@ -1074,6 +1087,8 @@ static vka_img *img_create_(const tex_t *t, const vka_fmt *f, uint32_t base, int
         static _Atomic int n; if (atomic_fetch_add(&n, 1) < 32)
             VLOGQ(tex, "zero-shared image: texture serial %llu %ux%u layers %u levels %u format %#x flags %#x: %.1f MiB of zeroed memory %s (memory of its own at its first write)", (unsigned long long)t->serial,
                  im->w, im->h, im->layers, im->levels, d->format, d->flags, mr.size / 1048576.0, fresh ? "made for its create info" : "shared with images of the same create info");
+    } else if (rta_ok && im->m.rta_slot) {
+        im->bytes = rta_fresh ? mr.size : 0; if (rta_fresh) vka_mem_grew(mr.size);
     } else { im->bytes = mr.size; g_img_bytes += mr.size; vka_mem_grew(mr.size); }
     g_img_made_n++; g_img_made_b += im->bytes ? im->bytes : fresh ? mr.size : 0;   // (a zero-shared image's bytes are the shared allocation's: counted once, when it is made)
     made_note((uint64_t)(uintptr_t)t->mem, im->w, im->h, im->layers, im->levels, d->format, d->flags, mr.size);

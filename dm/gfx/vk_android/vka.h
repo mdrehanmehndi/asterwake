@@ -330,9 +330,12 @@ typedef struct {
 int vka_fmt_of(int nvn_format, vka_fmt *f);         // 0 = no Vulkan format (logged once per format)
 // An image's memory (vka_imgmem.c): space in a shared block (blk, at off, units of 256 bytes) or a dedicated allocation (blk NULL, off 0); size = its memory requirements' size
 // z: zero-shared memory (vka_imem_bind_zero; dm is the shared allocation, freed with its last image)
-typedef struct { VkDeviceMemory dm; uint64_t off, size; void *blk; uint32_t units, align_units; int z; uint32_t spare; } vka_imem;   // spare: the memory type + 1 of a dedicated allocation that may hold another image later (0: freed with this one)
+typedef struct { VkDeviceMemory dm; uint64_t off, size; void *blk; uint32_t units, align_units; int z; uint32_t spare; uint16_t rta_slot; } vka_imem;   // spare: the memory type + 1 of a dedicated allocation that may hold another image later (0: freed with this one); rta_slot: RT-alias slot + 1
 VkResult vka_imem_bind(VkImage img, uint32_t type, const VkMemoryRequirements *mr, vka_imem *m);   // allocated and bound, or the error with nothing allocated
 VkResult vka_imem_bind_zero(VkImage img, uint32_t type, const VkMemoryRequirements *mr, const void *key, uint32_t klen, vka_imem *m, int *fresh);   // bound to the zeroed allocation of its key (vka_zshare.h)
+VkResult vka_imem_bind_rt_alias(VkImage img, uint32_t type, const VkMemoryRequirements *mr, const void *pool, uint64_t pgen, uint64_t off_lo, uint64_t off_hi, vka_imem *m, int *aliased, int *fresh);
+int vka_imem_rt_alias_switch(uint16_t rta_slot, uint64_t serial);
+void vka_imem_rt_alias_stats(uint64_t *n_alias, uint64_t *saved_b, uint64_t *n_groups);
 uint64_t vka_imem_zbytes(void); uint64_t vka_imem_zbytes_nolock(void);   // bytes of the zero-shared allocations
 void vka_imem_zowned(void);   // a zero-shared image got memory of its own (vka_tex.c img_own): counted for the stats line
 void vka_imem_free(vka_imem *m);   // after vkDestroyImage, once the GPU is done with the image

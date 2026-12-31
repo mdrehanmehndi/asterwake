@@ -352,9 +352,130 @@ void vka_imem_finish(const vka_imem *src, const vka_imem *dst, uint32_t runs, in
     while (gone) { iblock *x = gone; gone = x->next; block_release(x); }
 }
 
+// NVN2 (pool, pgen, offset_range) GPU-only RT aliasing (DM_OPT_RT_ALIAS=1): overlapping non-block_pair
+// slab-eligible RTs bind to the same VkDeviceMemory (created with VK_IMAGE_CREATE_ALIAS_BIT).
+enum { RTA_MAX = 256 };
+typedef struct {
+    VkDeviceMemory dm;
+    const void *pool;
+    uint64_t pgen, off_lo, off_hi, size, last_serial;
+    uint32_t mem_type;
+    int refs;
+    uint8_t valid;
+} rta_ent;
+static rta_ent g_rta[RTA_MAX];
+static uint64_t g_rta_aliased, g_rta_saved, g_rta_groups, g_rta_backing;
+
+VkResult vka_imem_bind_rt_alias(VkImage img, uint32_t type, const VkMemoryRequirements *mr,
+                                const void *pool, uint64_t pgen, uint64_t off_lo, uint64_t off_hi,
+                                vka_imem *m, int *aliased, int *fresh) {
+    memset(m, 0, sizeof *m); *aliased = 0; *fresh = 0;
+    if (!pool || !pgen || off_hi <= off_lo || !mr->alignment) return VK_ERROR_FEATURE_NOT_PRESENT;
+    if (vk.vkGetImageMemoryRequirements2) {
+        VkMemoryDedicatedRequirements dr = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS};
+        VkMemoryRequirements2 r2 = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, &dr};
+        VkImageMemoryRequirementsInfo2 ri = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, NULL, img};
+        vk.vkGetImageMemoryRequirements2(V.dev, &ri, &r2);
+        if (dr.requiresDedicatedAllocation) return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    pthread_mutex_lock(&g_imu);
+    int hit = -1, free_i = -1;
+    for (int i = 0; i < RTA_MAX; i++) {
+        if (!g_rta[i].valid) { if (free_i < 0) free_i = i; continue; }
+        const rta_ent *e = &g_rta[i];
+        if (e->pool == pool && e->pgen == pgen && e->mem_type == type &&
+            off_lo >= e->off_lo && off_hi <= e->off_hi) {
+            uint64_t rel = off_lo - e->off_lo;
+            if (rel % mr->alignment == 0 && rel + mr->size <= e->size) {
+                hit = i;
+                break;
+            }
+        }
+    }
+    if (hit >= 0) {
+        VkDeviceMemory dm = g_rta[hit].dm;
+        uint64_t rel = off_lo - g_rta[hit].off_lo;
+        g_rta[hit].refs++;
+        pthread_mutex_unlock(&g_imu);
+        VkResult r = vk.vkBindImageMemory(V.dev, img, dm, rel);
+        if (r) {
+            pthread_mutex_lock(&g_imu); g_rta[hit].refs--; pthread_mutex_unlock(&g_imu);
+            return r;
+        }
+        pthread_mutex_lock(&g_imu);
+        g_rta_aliased++;
+        g_rta_saved += mr->size;
+        uint64_t na = g_rta_aliased, sv = g_rta_saved, ng = g_rta_groups;
+        pthread_mutex_unlock(&g_imu);
+        m->dm = dm; m->off = rel; m->size = mr->size; m->rta_slot = (uint16_t)(hit + 1);
+        *aliased = 1;
+        if (na <= 8 || (na & 15) == 0)
+            VLOG("[rtalias] aliased #%llu: pool=%p [%#llx..%#llx] -> slot %d off=%#llx (%.1f MiB saved across %llu groups)",
+                 (unsigned long long)na, pool, (unsigned long long)off_lo, (unsigned long long)off_hi,
+                 hit, (unsigned long long)rel, sv / 1048576.0, (unsigned long long)ng);
+        return VK_SUCCESS;
+    }
+    if (free_i < 0) { pthread_mutex_unlock(&g_imu); return VK_ERROR_FEATURE_NOT_PRESENT; }
+    g_rta[free_i].valid = 1; g_rta[free_i].refs = 1; g_rta[free_i].pool = pool; g_rta[free_i].pgen = pgen;
+    g_rta[free_i].off_lo = off_lo; g_rta[free_i].off_hi = off_hi; g_rta[free_i].size = mr->size;
+    g_rta[free_i].mem_type = type; g_rta[free_i].last_serial = 0; g_rta[free_i].dm = VK_NULL_HANDLE;
+    pthread_mutex_unlock(&g_imu);
+    VkDeviceMemory dm = VK_NULL_HANDLE;
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = anon_hint(), .allocationSize = mr->size, .memoryTypeIndex = type};
+    VkResult r = vk.vkAllocateMemory(V.dev, &ai, NULL, &dm);
+    if (r || (r = vk.vkBindImageMemory(V.dev, img, dm, 0))) {
+        if (dm) vk.vkFreeMemory(V.dev, dm, NULL);
+        pthread_mutex_lock(&g_imu); g_rta[free_i].valid = 0; g_rta[free_i].refs = 0; pthread_mutex_unlock(&g_imu);
+        return r;
+    }
+    pthread_mutex_lock(&g_imu);
+    g_rta[free_i].dm = dm;
+    g_rta_groups++;
+    g_rta_backing += mr->size;
+    pthread_mutex_unlock(&g_imu);
+    m->dm = dm; m->off = 0; m->size = mr->size; m->rta_slot = (uint16_t)(free_i + 1);
+    *fresh = 1;
+    return VK_SUCCESS;
+}
+
+int vka_imem_rt_alias_switch(uint16_t rta_slot, uint64_t serial) {
+    if (!rta_slot || rta_slot > RTA_MAX) return 0;
+    int idx = (int)rta_slot - 1;
+    pthread_mutex_lock(&g_imu);
+    int sw = g_rta[idx].valid && g_rta[idx].last_serial != 0 && g_rta[idx].last_serial != serial;
+    if (g_rta[idx].valid) g_rta[idx].last_serial = serial;
+    pthread_mutex_unlock(&g_imu);
+    return sw;
+}
+
+void vka_imem_rt_alias_stats(uint64_t *n_alias, uint64_t *saved_b, uint64_t *n_groups) {
+    pthread_mutex_lock(&g_imu);
+    if (n_alias) *n_alias = g_rta_aliased;
+    if (saved_b) *saved_b = g_rta_saved;
+    if (n_groups) *n_groups = g_rta_groups;
+    pthread_mutex_unlock(&g_imu);
+}
+
 // The memory back (after vkDestroyImage of the image bound to it, once the GPU is done with it)
 void vka_imem_free(vka_imem *m) {
     if (!m->dm) return;
+    if (m->rta_slot && m->rta_slot <= RTA_MAX) {
+        int idx = (int)m->rta_slot - 1;
+        VkDeviceMemory dm_free = VK_NULL_HANDLE;
+        pthread_mutex_lock(&g_imu);
+        if (g_rta[idx].valid && g_rta[idx].refs > 0) {
+            if (--g_rta[idx].refs == 0) {
+                dm_free = g_rta[idx].dm;
+                g_rta_backing -= g_rta[idx].size;
+                g_rta_groups--;
+                g_rta[idx].valid = 0;
+                g_rta[idx].dm = VK_NULL_HANDLE;
+            }
+        }
+        pthread_mutex_unlock(&g_imu);
+        if (dm_free) vk.vkFreeMemory(V.dev, dm_free, NULL);
+        memset(m, 0, sizeof *m); return;
+    }
     if (m->z) {   // a zero-shared allocation: freed with its last image
         pthread_mutex_lock(&g_imu); int last = vkz_unref(&Z, (uint64_t)(uintptr_t)m->dm); pthread_mutex_unlock(&g_imu);
         if (last < 0) VRED_ONCE("zero-shared image memory given back twice or never taken (left as it is)");
@@ -412,10 +533,10 @@ uint64_t vka_imem_cache_bytes(uint64_t *slack) {
     pthread_mutex_lock(&g_imu);
     uint64_t blocks = S.blocks * BLOCK, zero;
     vkz_stats(&Z, NULL, NULL, &zero, NULL);
-    uint64_t bytes = blocks + S.ded_bytes + zero + g_sp.bytes + g_sps.bytes;
+    uint64_t bytes = blocks + S.ded_bytes + zero + g_sp.bytes + g_sps.bytes + g_rta_backing;
     *slack = blocks - S.run_bytes + g_sp.bytes + g_sps.bytes;
     pthread_mutex_unlock(&g_imu);
     return bytes;
 }
-uint64_t vka_imem_allocations(void) { pthread_mutex_lock(&g_imu); uint64_t c = S.blocks + S.ded + (uint64_t)Z.n + (uint64_t)g_sp.n + (uint64_t)g_sps.n; pthread_mutex_unlock(&g_imu); return c; }
+uint64_t vka_imem_allocations(void) { pthread_mutex_lock(&g_imu); uint64_t c = S.blocks + S.ded + (uint64_t)Z.n + (uint64_t)g_sp.n + (uint64_t)g_sps.n + g_rta_groups; pthread_mutex_unlock(&g_imu); return c; }
 #endif
