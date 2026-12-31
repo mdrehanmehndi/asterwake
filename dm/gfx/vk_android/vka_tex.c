@@ -176,13 +176,13 @@ static void bar_site_note(const char *file, int line) {
 }
 void vka_bar_site_dump(char *b, size_t n, double nf) {
     typedef struct { int i; uint64_t d; } bs_top;
-    bs_top top[6]; int nt = 0;
+    bs_top top[6] = {0}; int nt = 0;
     for (int i = 0; i < BS_N && g_bs[i].f; i++) {
         uint64_t cur = __atomic_load_n(&g_bs[i].n, __ATOMIC_RELAXED);
         uint64_t d = cur - g_bs[i].prev; g_bs[i].prev = cur;
         if (!d) continue;
+        if (nt == 6 && d <= top[5].d) continue;
         int j = nt < 6 ? nt++ : 5;
-        if (j == 5 && d <= top[5].d) continue;
         top[j].i = i; top[j].d = d;
         while (j > 0 && top[j].d > top[j - 1].d) { bs_top t = top[j]; top[j] = top[j - 1]; top[j - 1] = t; j--; }
     }
