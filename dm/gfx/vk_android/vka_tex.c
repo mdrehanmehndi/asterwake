@@ -165,11 +165,13 @@ void vka_barrier_at(VkCommandBuffer cb, const char *file, int line) {
     if (vka_gp_active) vka_gp_mark(cb, file, line);
     vka_xp_ts(cb, 8);
 }
+uint64_t g_bar_narrow_fb;
 void vka_barrier_narrow_at(VkCommandBuffer cb, VkPipelineStageFlags src_st, VkPipelineStageFlags dst_st, VkAccessFlags src_ac, VkAccessFlags dst_ac, const char *file, int line) {
     if (!VKA_ENV("DM_OPT_BARRIER_NARROW", 0)) { vka_barrier_at(cb, file, line); return; }
     // If a compute dispatch barrier is still pending and src_st does not cover COMPUTE_SHADER, fall back to a full barrier so compute ordering is never dropped.
     if (cb && atomic_load_explicit(&vka_disp_pend, memory_order_relaxed) == cb &&
         !(src_st & (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))) {
+        g_bar_narrow_fb++;
         vka_barrier_at(cb, file, line); return;
     }
     vka_n_bar++;

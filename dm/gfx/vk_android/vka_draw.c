@@ -82,11 +82,13 @@ static void pp_harvest(uint64_t cur_frame) {
         if (r == VK_NOT_READY) continue;
         if (r == VK_SUCCESS) {
             typedef struct { uint32_t w, h, draws, mesh_draws, cnt; int32_t fmt; uint8_t is_comp; double ms; } agg_t;
-            agg_t ag[PP_MAX]; int na = 0; double tot = 0.0;
+            agg_t ag[PP_MAX]; int na = 0; double tot = 0.0, gaps = 0.0;
             for (int i = 0; i < ps->n; i++) {
                 uint64_t t0 = ts[2 * i], t1 = ts[2 * i + 1];
                 double ms = (t1 > t0) ? (double)(t1 - t0) * g_pp_tick_ns / 1e6 : 0.0;
                 tot += ms;
+                if (i > 0 && t0 > ts[2 * i - 1])
+                    gaps += (double)(t0 - ts[2 * i - 1]) * g_pp_tick_ns / 1e6;
                 const pp_rec *pr = &ps->r[i];
                 int k = 0;
                 for (; k < na; k++)
@@ -94,11 +96,12 @@ static void pp_harvest(uint64_t cur_frame) {
                 if (k == na) { ag[na++] = (agg_t){pr->w, pr->h, pr->draws, pr->mesh_draws, 1, pr->fmt, pr->is_comp, ms}; }
                 else { ag[k].draws += pr->draws; ag[k].mesh_draws += pr->mesh_draws; ag[k].cnt++; ag[k].ms += ms; }
             }
+            double span = (ps->n > 0 && ts[2 * ps->n - 1] > ts[0]) ? (double)(ts[2 * ps->n - 1] - ts[0]) * g_pp_tick_ns / 1e6 : tot;
             for (int i = 0; i < na; i++) for (int j = i + 1; j < na; j++)
                 if (ag[j].ms > ag[i].ms) { agg_t tmp = ag[i]; ag[i] = ag[j]; ag[j] = tmp; }
             int top = na < 10 ? na : 10;
-            VLOG("passprof frame %llu: total=%.2f ms (%d brackets, %d keys, top %d)",
-                 (unsigned long long)ps->frame, tot, ps->n, na, top);
+            VLOG("passprof frame %llu: total=%.2f ms gaps=%.2f ms span=%.2f ms (%d brackets, %d keys, top %d)",
+                 (unsigned long long)ps->frame, tot, gaps, span, ps->n, na, top);
             for (int i = 0; i < top; i++) {
                 double pct = tot > 0.0 ? ag[i].ms * 100.0 / tot : 0.0;
                 VLOG("  #%d %ux%u fmt=%d%s: %.2f ms (%.1f%%) draws=%u mesh=%u (x%u)",
@@ -109,6 +112,7 @@ static void pp_harvest(uint64_t cur_frame) {
         ps->state = 0; ps->n = 0; ps->open_i = -1;
     }
 }
+static void opt5b_tick(uint64_t f);
 static void pp_sub_begin(VkCommandBuffer cb) {
     uint64_t vka_frame(void);
     g_pp_on = VKA_ENV("DM_OPT_PASS_PROF", 0) != 0;
@@ -120,6 +124,9 @@ static void pp_sub_begin(VkCommandBuffer cb) {
     if (g_pp_rec >= 0) {
         if (g_pp[g_pp_rec].frame != f) { g_pp[g_pp_rec].state = 2; g_pp[g_pp_rec].open_i = -1; g_pp_rec = -1; }
         else { g_pp[g_pp_rec].fence = vka_rp_fence(); return; }
+    }
+    if (g_pp_on && (f % 300) == 0 && f > 0) {
+        opt5b_tick(f);
     }
     if (f != g_pp_last_frame && (f % 60) == 0) {
         int slot = -1;
@@ -194,7 +201,7 @@ static double g_rtd_tick_ns;
 static int g_rtd_qp_ok = -1;
 static uint8_t g_rtd_ts_written[RTD_MAX_PASS];
 
-static int rtd_qp_init(void) {
+static int __attribute__((unused)) rtd_qp_init(void) {
     if (g_rtd_qp_ok >= 0) return g_rtd_qp_ok;
     g_rtd_qp_ok = 0;
     if (!V.dev || !V.props.limits.timestampComputeAndGraphics || V.props.limits.timestampPeriod <= 0.0f) return 0;
@@ -388,6 +395,7 @@ static inline void rtd_try_harvest(uint64_t f) {
     }
 }
 static inline void rtd_pre_begin(VkCommandBuffer cb, int p_idx) {
+    (void)cb; (void)p_idx;
     if (__builtin_expect(g_rtd_state >= 2, 1)) return;
     if (!VKA_ENV("DM_OPT_RT_DUMP", 0)) return;
     uint64_t vka_frame(void);
@@ -395,25 +403,17 @@ static inline void rtd_pre_begin(VkCommandBuffer cb, int p_idx) {
     if (g_rtd_state == 0 && rtd_check_arm(f)) {
         g_rtd_state = 1; g_rtd_frame = f; g_rtd_np = 0; g_rtd_nrt = 0; g_rtd_open = -1;
         memset(g_rtd_ts_written, 0, sizeof g_rtd_ts_written);
-        if (rtd_qp_init()) vk.vkCmdResetQueryPool(cb, g_rtd_qp, 0, RTD_MAX_PASS * 2);
+        /* Query-pool timestamps removed here: un-synced vkCmdResetQueryPool/vkCmdWriteTimestamp
+         * tripped Turnip DEVICE_LOST under async encoder. Use DM_OPT_PASS_PROF=1 for GPU ms. */
     }
     if (g_rtd_state == 1 && f != g_rtd_frame) {
         rtd_flush();
         if (g_rtd_state >= 2) return;
         g_rtd_frame = f;
-        if (g_rtd_qp_ok == 1 && g_rtd_qp) vk.vkCmdResetQueryPool(cb, g_rtd_qp, 0, RTD_MAX_PASS * 2);
-    }
-    if (g_rtd_state == 1 && g_rtd_np >= 0 && g_rtd_np < RTD_MAX_PASS && g_rtd_qp_ok == 1 && g_rtd_qp) {
-        vk.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_rtd_qp, (uint32_t)(g_rtd_np * 2));
-        g_rtd_ts_written[g_rtd_np] |= 1;
     }
 }
 static inline void rtd_post_end(VkCommandBuffer cb, int p_idx) {
-    if (__builtin_expect(g_rtd_state != 1, 1)) return;
-    if (p_idx >= 0 && p_idx < RTD_MAX_PASS && g_rtd_qp_ok == 1 && g_rtd_qp) {
-        vk.vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_rtd_qp, (uint32_t)(p_idx * 2 + 1));
-        g_rtd_ts_written[p_idx] |= 2;
-    }
+    (void)cb; (void)p_idx;
 }
 static inline void rtd_pass_begin(int classic, uint32_t w, uint32_t h, int nc, vka_img *const *im, const VkRenderingAttachmentInfo *ca, const VkRenderingAttachmentInfo *dp) {
     if (__builtin_expect(g_rtd_state == 3, 1)) return;
@@ -1044,12 +1044,23 @@ void vka_rp_end(void) {
     rtd_post_end(g_cb, g_rtd_open);
     rtd_pass_end();
     pp_end(g_cb);
-    vka_barrier_narrow(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
-                       VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                       VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                       VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
-                       VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);   // the pass's writes before whatever reads them next (copies, the present, the next pass's samples)
+    if (VKA_ENV("DM_OPT_RP_END_NARROW", 0) && !R.swrite && (R.nci > 0 || R.df || R.sf)) {
+        VkAccessFlags src_ac = (R.nci > 0 ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : 0) |
+                               ((R.df || R.sf) ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0);
+        vka_barrier_narrow(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           src_ac,
+                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    } else {
+        vka_barrier_narrow(g_cb, VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                           VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);   // the pass's writes before whatever reads them next (copies, the present, the next pass's samples)
+    }
     if (atomic_load_explicit(&vka_crash_active, memory_order_relaxed) && crash_draws) {
         vka_crash_mark(crash_kind, vka_n_rp, crash_draws, crash_shader, crash_pixel);
         crash_draws = 0;
@@ -5063,6 +5074,19 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
         vka_nan_dispatch(g_cb, sh[5]->key, ims, m);
     }
     g_dispatches++;
+}
+static void opt5b_tick(uint64_t f) {
+    extern uint64_t vka_n_rp, vka_n_bar, g_bar_narrow_fb;
+    static uint64_t o_f, o_rp, o_bar, o_bk, o_bl, o_fb, o_v1, o_v2, o_v4, o_vm, o_ds, o_dv;
+    if (f <= o_f) return;
+    double nf = (double)(f - o_f);
+    VLOG("[opt5b] f=%llu: rp=%.1f bar=%.1f (kept=%.1f late=%.1f disp_fb=%.1f) vrs(1x1=%.1f 2x1=%.1f 2x2=%.1f mist=%.1f) disp(set=%.1f sav=%.1f)",
+         (unsigned long long)f, (vka_n_rp - o_rp) / nf, (vka_n_bar - o_bar) / nf,
+         (g_bar_kept - o_bk) / nf, (g_bar_late - o_bl) / nf, (g_bar_narrow_fb - o_fb) / nf,
+         (g_vrs_1x1 - o_v1) / nf, (g_vrs_2x1 - o_v2) / nf, (g_vrs_2x2 - o_v4) / nf, (g_vrs_mist - o_vm) / nf,
+         (g_disp_settled - o_ds) / nf, (g_disp_saved - o_dv) / nf);
+    o_f = f; o_rp = vka_n_rp; o_bar = vka_n_bar; o_bk = g_bar_kept; o_bl = g_bar_late; o_fb = g_bar_narrow_fb;
+    o_v1 = g_vrs_1x1; o_v2 = g_vrs_2x1; o_v4 = g_vrs_2x2; o_vm = g_vrs_mist; o_ds = g_disp_settled; o_dv = g_disp_saved;
 }
 void vka_vrs_stats(char *b, size_t n, double frames) {
     static uint64_t c0[9];

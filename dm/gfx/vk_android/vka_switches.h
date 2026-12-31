@@ -29,9 +29,11 @@
     X(DM_OPT_A720_AFFINITY,      1, live, perf, "", 0, "0: disable C-side A720 thermal-clamp affinity for vk-replay/vk-enc and A520 pinning for background workers") \
     X(DM_OPT_BARRIER_NARROW,     0, live, draw, "", 0, "1: narrow provably safe ALL_COMMANDS barriers in vka_draw.c/vka_tex.c to exact stage+access masks") \
     X(DM_OPT_GRASS_MEM,          1, live, mem, "", 0, "0: disable Alpine shared mesh arena shrink-back (DM_VK_MESH_ARENA_COMPACT)") \
+    X(DM_OPT_MEMU_BAR_NARROW,    0, live, draw, "", 0, "1: narrow MEMU_SETUP/MEMU_END ALL_COMMANDS barriers in vka_memu_draw.inc to exact graphics/compute/transfer stages") \
     X(DM_OPT_MESH_PAIR,          1, live, shader, "", 0, "0: disable Alpine mesh wave64 identity-atomic pairing and half-wave broadcast rewrite") \
     X(DM_OPT_MESH_SOA_FIX,       0, live, shader, "", 0, "1: enable component-major mesh vertex order with exact arena-fit bound and rejection logging") \
     X(DM_OPT_PASS_PROF,          0, live, perf, "", 0, "1: bracket render passes and compute batches every 60 frames with non-blocking vkCmdWriteTimestamp2 and log top-10 GPU ms passes") \
+    X(DM_OPT_RP_END_NARROW,      0, live, draw, "", 0, "1: narrow vka_rp_end() barrier when !R.swrite (drop SHADER_WRITE src and vertex/index/indirect/uniform dst)") \
     X(DM_OPT_RP_MERGE,           0, live, draw, "", 0, "1: defer provably safe mid-pass render-pass splits (zero unsafe barrier drops)") \
     X(DM_OPT_RP_SPLIT_LOG,       0, live, perf, "", 0, "1: log exact vka_rp_end() split reason per pass inside the armed rtdump frame") \
     X(DM_OPT_RT_ALIAS,           0, restart, mem, "", 0, "1: alias overlapping GPU-only non-block_pair slab RTs onto shared VkDeviceMemory via NVN2 (pool, pgen, offset_range)") \
