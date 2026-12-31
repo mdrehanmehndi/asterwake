@@ -44,6 +44,7 @@ enum { PP_SLOTS = 4, PP_MAX = 256 };
 typedef struct { uint32_t w, h, draws, mesh_draws; int32_t fmt; uint8_t is_comp; } pp_rec;
 typedef struct { VkQueryPool qp; int state; uint64_t frame, fence; int n, open_i; pp_rec r[PP_MAX]; } pp_slot;
 static int g_pp_on, g_pp_rec = -1, g_pp_ok = -1;
+int vka_pp_on(void) { return g_pp_on; }
 static double g_pp_tick_ns;
 static PFN_vkCmdWriteTimestamp2 g_pp_ts2;
 static PFN_vkCmdResetQueryPool g_pp_reset;
@@ -105,8 +106,28 @@ static void pp_harvest(uint64_t cur_frame) {
             for (int i = 0; i < top; i++) {
                 double pct = tot > 0.0 ? ag[i].ms * 100.0 / tot : 0.0;
                 VLOG("  #%d %ux%u fmt=%d%s: %.2f ms (%.1f%%) draws=%u mesh=%u (x%u)",
-                     i + 1, ag[i].w, ag[i].h, (int)ag[i].fmt, ag[i].is_comp ? " [CS]" : "",
+                     i + 1, ag[i].w, ag[i].h, (int)ag[i].fmt,
+                     ag[i].is_comp == 2 ? " [MEMU]" : ag[i].is_comp ? " [CS]" : "",
                      ag[i].ms, pct, ag[i].draws, ag[i].mesh_draws, ag[i].cnt);
+            }
+            if (ps->n > 1) {
+                typedef struct { double ms; int idx; } gap_t;
+                gap_t gs[PP_MAX]; int ng = 0;
+                for (int i = 1; i < ps->n; i++) {
+                    if (ts[2 * i] > ts[2 * i - 1])
+                        gs[ng++] = (gap_t){(double)(ts[2 * i] - ts[2 * i - 1]) * g_pp_tick_ns / 1e6, i};
+                }
+                for (int i = 0; i < ng; i++) for (int j = i + 1; j < ng; j++)
+                    if (gs[j].ms > gs[i].ms) { gap_t t = gs[i]; gs[i] = gs[j]; gs[j] = t; }
+                int gtop = ng < 8 ? ng : 8;
+                char gb[512]; size_t gn = (size_t)snprintf(gb, sizeof gb, "  gaps top%d:", gtop);
+                for (int i = 0; i < gtop && gn < sizeof gb; i++) {
+                    const pp_rec *a = &ps->r[gs[i].idx - 1], *b = &ps->r[gs[i].idx];
+                    gn += (size_t)snprintf(gb + gn, sizeof gb - gn, " %.2fms(%ux%u%s->%ux%u%s)",
+                                           gs[i].ms, a->w, a->h, a->is_comp == 2 ? "M" : a->is_comp ? "C" : "R",
+                                           b->w, b->h, b->is_comp == 2 ? "M" : b->is_comp ? "C" : "R");
+                }
+                VLOG("%s", gb);
             }
         }
         ps->state = 0; ps->n = 0; ps->open_i = -1;
@@ -5077,14 +5098,18 @@ void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
 }
 static void opt5b_tick(uint64_t f) {
     extern uint64_t vka_n_rp, vka_n_bar, g_bar_narrow_fb;
+    extern void vka_bar_site_dump(char *b, size_t n, double nf);
     static uint64_t o_f, o_rp, o_bar, o_bk, o_bl, o_fb, o_v1, o_v2, o_v4, o_vm, o_ds, o_dv;
     if (f <= o_f) return;
     double nf = (double)(f - o_f);
-    VLOG("[opt5b] f=%llu: rp=%.1f bar=%.1f (kept=%.1f late=%.1f disp_fb=%.1f) vrs(1x1=%.1f 2x1=%.1f 2x2=%.1f mist=%.1f) disp(set=%.1f sav=%.1f)",
+    double d_set = (g_disp_settled >= o_ds) ? (g_disp_settled - o_ds) / nf : 0.0;
+    double d_sav = (g_disp_saved >= o_dv) ? (g_disp_saved - o_dv) / nf : 0.0;
+    char sb[384]; vka_bar_site_dump(sb, sizeof sb, nf);
+    VLOG("[opt5b] f=%llu: rp=%.1f bar=%.1f (kept=%.1f late=%.1f disp_fb=%.1f) vrs(1x1=%.1f 2x1=%.1f 2x2=%.1f mist=%.1f) disp(set=%.1f sav=%.1f)%s",
          (unsigned long long)f, (vka_n_rp - o_rp) / nf, (vka_n_bar - o_bar) / nf,
          (g_bar_kept - o_bk) / nf, (g_bar_late - o_bl) / nf, (g_bar_narrow_fb - o_fb) / nf,
          (g_vrs_1x1 - o_v1) / nf, (g_vrs_2x1 - o_v2) / nf, (g_vrs_2x2 - o_v4) / nf, (g_vrs_mist - o_vm) / nf,
-         (g_disp_settled - o_ds) / nf, (g_disp_saved - o_dv) / nf);
+         d_set, d_sav, sb);
     o_f = f; o_rp = vka_n_rp; o_bar = vka_n_bar; o_bk = g_bar_kept; o_bl = g_bar_late; o_fb = g_bar_narrow_fb;
     o_v1 = g_vrs_1x1; o_v2 = g_vrs_2x1; o_v4 = g_vrs_2x2; o_vm = g_vrs_mist; o_ds = g_disp_settled; o_dv = g_disp_saved;
 }

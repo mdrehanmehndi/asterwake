@@ -157,8 +157,44 @@ void vka_xp_ts(VkCommandBuffer cb, int site) {
     if (cb == vka_rp_cb()) vka_enc_sync();
     rs(cb, qp, q, 1); wr(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, q);
 }
+extern int vka_pp_on(void);
+enum { BS_N = 32 };
+static struct { const char *f; int line; uint64_t n, prev; } g_bs[BS_N];
+static void bar_site_note(const char *file, int line) {
+    if (__builtin_expect(!vka_pp_on(), 1)) return;
+    for (int i = 0; i < BS_N; i++) {
+        const char *ef = __atomic_load_n(&g_bs[i].f, __ATOMIC_RELAXED);
+        if (ef == file && g_bs[i].line == line) { __atomic_fetch_add(&g_bs[i].n, 1, __ATOMIC_RELAXED); return; }
+        if (!ef) {
+            const char *exp = NULL;
+            if (__atomic_compare_exchange_n(&g_bs[i].f, &exp, file, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+                g_bs[i].line = line; g_bs[i].prev = 0; __atomic_store_n(&g_bs[i].n, 1, __ATOMIC_RELAXED); return;
+            }
+            if (exp == file && g_bs[i].line == line) { __atomic_fetch_add(&g_bs[i].n, 1, __ATOMIC_RELAXED); return; }
+        }
+    }
+}
+void vka_bar_site_dump(char *b, size_t n, double nf) {
+    struct { int i; uint64_t d; } top[6]; int nt = 0;
+    for (int i = 0; i < BS_N && g_bs[i].f; i++) {
+        uint64_t d = g_bs[i].n - g_bs[i].prev; g_bs[i].prev = g_bs[i].n;
+        if (!d) continue;
+        int j = nt < 6 ? nt++ : 5;
+        if (j == 5 && d <= top[5].d) continue;
+        top[j].i = i; top[j].d = d;
+        while (j > 0 && top[j].d > top[j - 1].d) { struct { int i; uint64_t d; } t = top[j]; top[j] = top[j - 1]; top[j - 1] = t; j--; }
+    }
+    size_t k = 0; if (n) b[0] = 0;
+    if (!nt) return;
+    k += (size_t)snprintf(b + k, n - k, " sites:");
+    for (int r = 0; r < nt && k < n; r++) {
+        const char *f = g_bs[top[r].i].f, *s = strrchr(f, '/');
+        k += (size_t)snprintf(b + k, n - k, " %s:%d=%.1f", s ? s + 1 : f, g_bs[top[r].i].line, top[r].d / nf);
+    }
+}
 void vka_barrier_at(VkCommandBuffer cb, const char *file, int line) {
     vka_n_bar++;
+    bar_site_note(file, line);
     { extern uint64_t vka_disp_cleared; VkCommandBuffer p = cb; if (cb && atomic_compare_exchange_strong(&vka_disp_pend, &p, VK_NULL_HANDLE)) vka_disp_cleared++; }   // this barrier also orders the dispatches before it (vka_disp_settle)
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
@@ -175,6 +211,7 @@ void vka_barrier_narrow_at(VkCommandBuffer cb, VkPipelineStageFlags src_st, VkPi
         vka_barrier_at(cb, file, line); return;
     }
     vka_n_bar++;
+    bar_site_note(file, line);
     if (src_st & (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT)) {
         extern uint64_t vka_disp_cleared; VkCommandBuffer p = cb;
         if (cb && atomic_compare_exchange_strong(&vka_disp_pend, &p, VK_NULL_HANDLE)) vka_disp_cleared++;

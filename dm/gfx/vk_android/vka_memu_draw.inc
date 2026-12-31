@@ -395,6 +395,7 @@ int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8
     memu_ent *e = idx >= 0 && idx < MB.o.n && MB.e[idx].ok ? &MB.e[idx] : NULL;
     switch (phase) {
     case MEMU_SETUP:
+        if (g_pp_rec >= 0) pp_begin(g_cb, 0, 0, -2, 2);
         memu_restart(); occ_prepare();
         if (VKA_ENV("DM_OPT_MEMU_BAR_NARROW", 0))
             vka_barrier_narrow(g_cb,
@@ -424,7 +425,7 @@ int vka_memu_batch(int phase, const vka_dstate *d, const p_draw *dw, const uint8
             e->mesh = memu_dispatch(d, 7, e->mcs, &e->ml, e->mp, idx, VKA_ENV("DM_VK_MEMU_ARG_ALIGN", 1) ? VKA_MEMU_R_MESH_XA : VKA_MEMU_R_MESH_X);
         break;
     case MEMU_END:
-        memu_bar(1); vka_memu_n_batches++; vka_memu_n_draws += (uint64_t)MB.o.n; break;
+        memu_bar(1); if (g_pp_rec >= 0) pp_end(g_cb); vka_memu_n_batches++; vka_memu_n_draws += (uint64_t)MB.o.n; break;
     }
     return 1;
 }
