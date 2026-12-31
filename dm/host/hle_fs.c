@@ -260,6 +260,7 @@ static const char *fwd_slashes(const char *p, char *buf, size_t n) {
 static int norm_rest(const char *rest, char *out, size_t n);
 static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n);
 static void *ovl_idx_build(const char *overlay);
+static void ovl_apply(mount_t *m);
 // A path on an image mount: returns 1 with the mount in *mi and the entry in *k (-1 with errno set when there is none); 0 for a path on any other mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
 static int img_path(const char *p, int *mi, int64_t *k) {
     PATH_LOCK(); char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = p ? strchr(p, ':') : NULL; if (!c) return 0;
@@ -316,10 +317,7 @@ static Result mount_ex(const char *name, const char *dir, int ro, int txn, int s
     g_mnt[s].txn_root = -1; g_mnt[s].save = txn; g_mnt[s].aoc = 0; g_mnt[s].released = 0;
     atomic_store(&g_mnt[s].poison, 0);
     atomic_store(&g_mnt[s].first_write_ns, 0);
-    if (!strcmp(name, "rom") && getenv("DM_ROMFS_OVERLAY")) {
-        strlcpy(g_mnt[s].overlay, getenv("DM_ROMFS_OVERLAY"), sizeof g_mnt[0].overlay);
-        if (!g_mnt[s].ovl_idx) g_mnt[s].ovl_idx = ovl_idx_build(g_mnt[s].overlay);
-    }
+    if (!strcmp(name, "rom")) ovl_apply(&g_mnt[s]);
     // The transaction directory cannot be set up (leftovers cannot be cleared / clone failed, which really happens on a full disk): do not exit; mount the committed directory read-only -- saves still read, every write fails, commits are no-ops, the committed version is untouched, and the front end is told
     // (each of these three failures used to call die: with the phone's storage full the game exited as soon as it mounted its saves)
     int txn_err = 0, k = 0;
@@ -609,6 +607,36 @@ static void ovl_walk(ovl_set *st, const char *root, const char *rel, int depth) 
     closedir(d);
 }
 
+static void ovl_apply(mount_t *m) {
+    const char *fast = getenv("DM_ROMFS_OVERLAY_FAST");
+    const char *base = getenv("DM_ROMFS_OVERLAY");
+    char merged[4096]; merged[0] = 0;
+    if (fast && fast[0]) {
+        strlcpy(merged, fast, sizeof merged);
+        if (base && base[0]) {
+            char *cp = strdup(base);
+            if (cp) {
+                char *save = NULL;
+                for (char *tok = strtok_r(cp, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
+                    if (!*tok || strstr(tok, "/asterwake_hotfix/romfs_overlay")) continue;
+                    size_t l = strlen(merged);
+                    if (l + 1 + strlen(tok) + 1 < sizeof merged) {
+                        if (l) merged[l++] = ':';
+                        strlcpy(merged + l, tok, sizeof merged - l);
+                    }
+                }
+                free(cp);
+            }
+        }
+    } else if (base && base[0]) {
+        strlcpy(merged, base, sizeof merged);
+    }
+    if (!merged[0]) return;
+    if (m->ovl_idx && !strcmp(m->overlay, merged)) return;
+    strlcpy(m->overlay, merged, sizeof m->overlay);
+    if (!m->ovl_idx) m->ovl_idx = ovl_idx_build(m->overlay);
+}
+
 static void *ovl_idx_build(const char *overlay) {
     const char *env = getenv("DM_OPT_OVL_INDEX");
     if (env && !atoi(env)) return NULL;
@@ -746,10 +774,10 @@ HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host d
 HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", Result, h_fs_MountRom, const char *name, void *cache, size_t sz) { dm_thread_service_request();
     (void)cache; (void)sz; char b[1024];
     Result r = mount(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1);
-    if (r == RES_OK && getenv("DM_ROMFS_OVERLAY")) {
+    if (r == RES_OK && (getenv("DM_ROMFS_OVERLAY") || getenv("DM_ROMFS_OVERLAY_FAST"))) {
         PATH_LOCK();
         for (int i = 0; i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) {
-            strlcpy(g_mnt[i].overlay, getenv("DM_ROMFS_OVERLAY"), sizeof g_mnt[i].overlay); break;
+            ovl_apply(&g_mnt[i]); break;
         }
     }
     return r;

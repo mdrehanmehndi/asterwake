@@ -3210,9 +3210,7 @@ static void img_limit_update(uint64_t cur_frame, vktl_cfg cfg) {   // caller hol
             uint64_t swap_cap_mib = swap_mib >= 800 ? 900 : swap_mib >= 400 ? 1050 : (swap_mib > 160 ? (1200 - ((swap_mib - 160) * 150) / 240) : 1200);
             int want_keep = frames < 300 ? 300 : frames;
             if (evict_fix && (over_budget || swap_mib > 512 || (g_img_saver.cpu_known && anon_mib < 600))) {
-                if ((g_img_saver.cpu_known && anon_mib < 400) || swap_mib > 1536) want_keep = 45;
-                else if ((g_img_saver.cpu_known && anon_mib < 600) || swap_mib > 1024) want_keep = 90;
-                else want_keep = 120;
+                want_keep = 240;   // 8 s at 30 fps: prevents Kokiri camera-turn remake churn while still letting stale assets go
                 if (want_keep < VKTL_WS_FRAMES + 1) want_keep = VKTL_WS_FRAMES + 1;
             }
             if (want_keep != frames) {
@@ -4006,7 +4004,7 @@ static void vka_tex_prune_locked(void) {
     // DM_VK_IMG_DIAG: what keeps each image from this pass, by the first rule that keeps it and frames since it was drawn (prune_blk_log). Since 484 (e8v, 2026-12-11:
     // 469 MiB counted evictable at death, but the light atlases a pool slot names never are)
     int once_pf = g_park_once_bytes && vktl_park_once_pressure(cfg.saver, g_img_tight, saver_due) ? park_frames() : 0;
-    uint64_t shield_win = (VKA_ENV("DM_OPT_SAVER_EVICT_FIX", 1) && ((g_img_saver.cpu_known && (g_img_saver.anon >> 20) < 600) || (g_img_saver.swap >> 20) > 1024)) ? 600 : VKTL_SHIELD_WINDOW;
+    uint64_t shield_win = (VKA_ENV("DM_OPT_SAVER_EVICT_FIX", 1) && ((g_img_saver.cpu_known && (g_img_saver.anon >> 20) < 600) || (g_img_saver.swap >> 20) > 1024)) ? 900 : VKTL_SHIELD_WINDOW;
     unsigned rc_start = g_rc.at;
     int dg = VKA_ENVF("DM_VK_IMG_DIAG", 0.0) > 0;
     if (dg) memset(g_pblk, 0, sizeof g_pblk);
