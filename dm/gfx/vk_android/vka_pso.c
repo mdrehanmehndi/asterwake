@@ -1961,6 +1961,40 @@ static gval *gfx_obtain(const gkey_full *fk, uint64_t h, size_t len, vka_shader 
 static VkPipeline cs_obtain(vka_shader *cs, const vka_layout *lay, int prewarm, int *made, uint64_t umask, uint64_t smask, int frame);
 static int gfx_cached(const gkey_full *fk, uint64_t h, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k, int *made);
 static int cs_cached(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, int *made);
+static int cs_disk_warm(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask);
+static VkPipeline graphics_from_cache(VkPipelineCache cache, VkPipelineCreateFlags flags, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k);
+static _Atomic uint32_t g_dw_slow;
+static uint64_t pw_self_anon_mb(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char ln[128]; uint64_t kb = 0;
+    while (fgets(ln, sizeof ln, f)) {
+        if (!strncmp(ln, "RssAnon:", 8)) { kb = strtoull(ln + 8, NULL, 10); break; }
+    }
+    fclose(f);
+    return kb / 1024;
+}
+static void pw_disk_purge(void) {
+    int purged = 0;
+#ifdef M_PURGE_ALL
+    purged = mallopt(M_PURGE_ALL, 0);
+#endif
+#ifdef M_PURGE
+    if (!purged) purged = mallopt(M_PURGE, 0);
+#endif
+    (void)purged;
+}
+static int pw_parse_range(uint32_t total, uint32_t *out_st, uint32_t *out_en) {
+    const char *e = getenv("DM_OPT_PREWARM_RANGE");
+    if (!e || !*e) return 0;
+    unsigned st = 0, en = 0;
+    if (sscanf(e, "%u:%u", &st, &en) != 2) return 0;
+    if (st > total) st = total;
+    if (en > total) en = total;
+    if (en < st) en = st;
+    *out_st = st; *out_en = en;
+    return 1;
+}
 static int g_prep_floor, g_prep_guard;
 static _Atomic int g_prep_low;
 static int prep_low_memory(uint64_t available) {
@@ -2367,6 +2401,7 @@ static void *pw_main(void *a) {
     pc_open();   // wait until pw_start has published the actual number of workers
     setpriority(PRIO_PROCESS, 0, 10);   // this thread (Linux: per-thread nice), under the game's threads
     uint32_t n = g_pw_target, nm = g_pw_mesh, me = atomic_fetch_add(&g_pw_tix, 1);
+    int disk_only = VKA_ENV("DM_OPT_PREWARM_DISK_ONLY", 0) != 0;
     const size_t *offs = g_pw_order;
     // Every thread but the first waits while the phone has less than DM_VK_PREWARM_MEM_MB (default 2048) available: compiles take the driver hundreds of MB each, and
     // with the game's first 3D scene loaded the phone had 1.1-1.9 GB left; four threads then ran it out (Turnip run t-tur1c: MemAvailable 0.38 GB, mprotect failing with
@@ -2442,6 +2477,35 @@ static void *pw_main(void *a) {
         g_pw_build_hash = vka_pw_hash(&r, kb);
         if (!g_pw_build_hash) g_pw_build_hash = 1;
         if (bad) { atomic_fetch_add(&g_pw_bad, 1); pw_mark_bad(offs[i]); }
+        else if (disk_only) {
+            if (vka_pw_is_compute(r.kind)) {
+                vka_pw_images image = {0};
+                if (r.kind == VKA_PW_CS_IMAGE) memcpy(&image, kb, sizeof image);
+                if (cs_disk_warm(sh[5], &lay, image.uint_mask, image.sint_mask)) { made = 1; built = 1; }
+                else atomic_fetch_add(&g_pw_failed, 1);
+            } else {
+                vka_gkey k; memset(&k, 0, sizeof k); memcpy(&k, kb, r.klen < sizeof k ? r.klen : sizeof k);
+                if (k.vin_static != (uint32_t)!V.vin_dyn) { bad = 1; atomic_fetch_add(&g_pw_bad, 1); }
+                else {
+                    VkPipeline p = graphics_from_cache(g_pc, 0, sh, &lay, &k);
+                    if (p) { vk.vkDestroyPipeline(V.dev, p, NULL); made = 1; built = 1; }
+                    else atomic_fetch_add(&g_pw_failed, 1);
+                }
+            }
+            uint64_t dt_ns = now_ns() - start;
+            if (dt_ns > 1000000000ull) {
+                atomic_fetch_add(&g_dw_slow, 1);
+                const vka_shader *s0 = vka_pw_is_compute(r.kind) ? sh[5] : r.kind == VKA_PW_MESH ? sh[7] : sh[0];
+                const vka_shader *s1 = vka_pw_is_compute(r.kind) ? NULL : sh[1];
+                VLOG("compile of %.1f s on vk-prewarm (disk-only): shaders %016llx / %016llx",
+                     dt_ns / 1e9, (unsigned long long)(s0 ? s0->key : 0), (unsigned long long)(s1 ? s1->key : 0));
+            }
+            uint32_t dk = atomic_load(&g_pw_checked) + 1;
+            if ((dk & 63) == 0) pw_disk_purge();
+            if (dk % 250 == 0 || dk == n)
+                VLOG("[disk-warm] done=%u/%u elapsed_s=%.1f slow_gt1s=%u anon_mb=%llu",
+                     dk, n, (now_ns() - g_pw_t0) / 1e9, (unsigned)atomic_load(&g_dw_slow), (unsigned long long)pw_self_anon_mb());
+        }
         else if (vka_pw_is_compute(r.kind)) {
             vka_pw_images image = {0};
             if (r.kind == VKA_PW_CS_IMAGE) memcpy(&image, kb, sizeof image);
@@ -2486,9 +2550,15 @@ static void *pw_main(void *a) {
         if (made && atomic_load(&g_prep)) vka_pso_save(0);
         setpriority(PRIO_PROCESS, 0, 10);   // back under the game's threads if a waiting frame path raised it (busy_wait)
     }
-    if (!atomic_load(&g_prep_low)) hold_compute();   // (the library's compute pipelines, inside the hold only, unless the import's record says they are made)
-    if (!atomic_load(&g_prep_low)) pred_phase();     // (DM_VK_PREDICT: the boot predictions, inside the hold only)
+    if (!disk_only && !atomic_load(&g_prep_low)) hold_compute();   // (the library's compute pipelines, inside the hold only, unless the import's record says they are made)
+    if (!disk_only && !atomic_load(&g_prep_low)) pred_phase();     // (DM_VK_PREDICT: the boot predictions, inside the hold only)
     if (atomic_fetch_add(&g_pw_done, 1) + 1 == (uint32_t)g_pw_threads) {
+        if (disk_only) {
+            pw_disk_purge();
+            VLOG("[disk-warm] done=%u/%u elapsed_s=%.1f slow_gt1s=%u anon_mb=%llu (flushing disk$0 2s)",
+                 atomic_load(&g_pw_checked), n, (now_ns() - g_pw_t0) / 1e9, (unsigned)atomic_load(&g_dw_slow), (unsigned long long)pw_self_anon_mb());
+            usleep(2000000);
+        }
         int held = atomic_load(&g_prep);   // (0: the hold ended before, the game plays: no purge under its threads' allocations)
         int deferred = atomic_load(&g_pred_checked) < atomic_load(&g_pred_total) && pred_seconds_left(now_ns()) == 0;
         prep_end(atomic_load(&g_prep_low) ? "memory reserve reached" : deferred ? "remaining predictions deferred" : "every key checked");
@@ -2582,15 +2652,30 @@ static void pw_start(void) {
     g_prep_guard = VKA_ENV("DM_VK_PSO_PREP_GUARD", 1);
     int nt = VKA_ENV("DM_VK_PREWARM", V.qcom_old ? 0 : 4);
     uint32_t max = (uint32_t)VKA_ENV("DM_VK_PREWARM_MAX", 8192);
-    g_pw_target = g_pw_load_n < max ? g_pw_load_n : max;
-    if (nt > 0 && max && !g_pw_load_n) pw_source_start();
+    uint32_t r_st = 0, r_en = 0;
+    int has_range = pw_parse_range(g_pw_load_n, &r_st, &r_en);
+    int disk_only = VKA_ENV("DM_OPT_PREWARM_DISK_ONLY", 0) != 0;
+    atomic_store(&g_dw_slow, 0);
+    g_pw_target = has_range ? (r_en - r_st) : (g_pw_load_n < max ? g_pw_load_n : max);
+    if (nt > 0 && (max || has_range) && !g_pw_load_n) pw_source_start();
     else atomic_store(&g_source_progress, -1);
-    int mesh_hold = g_pred_on && V.memu && max && VKA_ENV("DM_VK_PREPARE", 1);
+    int mesh_hold = !disk_only && g_pred_on && V.memu && max && VKA_ENV("DM_VK_PREPARE", 1);
     if (nt <= 0 || (!g_pw_target && !mesh_hold)) { atomic_store(&g_prepare_state, -1); if (g_pw_load_n) VLOGQ(pso, "prewarm: off (%s): %u keys not made ahead", getenv("DM_VK_PREWARM") ? "DM_VK_PREWARM=0" : "default on Qualcomm's driver before 512.800; DM_VK_PREWARM=4 on", g_pw_load_n); return; }
-    int saver = pw_pick_on();   // (DM_VK_PREWARM_PICK, default the saver)
+    int saver = has_range ? 0 : pw_pick_on();   // (DM_VK_PREWARM_PICK, default the saver)
     if (saver) heavy_load();   // select with the shaders earlier runs found long on this driver
-    if (g_pw_target && !pw_order(saver)) { atomic_store(&g_prepare_state, -3); return; }
-    uint32_t pstart = (uint32_t)VKA_ENV("DM_VK_PREWARM_START", 0);
+    if (has_range) {
+        g_pw_order = malloc((size_t)(g_pw_target ? g_pw_target : 1) * sizeof *g_pw_order);
+        if (!g_pw_order) { atomic_store(&g_prepare_state, -3); return; }
+        size_t off = 0; uint32_t k = 0;
+        for (uint32_t i = 0; i < r_en && i < g_pw_load_n; i++) {
+            pwrec r; memcpy(&r, g_pw_load + off, sizeof r);
+            if (i >= r_st) g_pw_order[k++] = off;
+            off += pw_size(&r);
+        }
+        g_pw_target = k; g_pw_mesh = 0;
+        VLOGQ(pso, "prewarm range (DM_OPT_PREWARM_RANGE): raw recipes [%u, %u) of %u (%u keys, disk_only=%d)", r_st, r_en, g_pw_load_n, g_pw_target, disk_only);
+    } else if (g_pw_target && !pw_order(saver)) { atomic_store(&g_prepare_state, -3); return; }
+    uint32_t pstart = has_range ? 0 : (uint32_t)VKA_ENV("DM_VK_PREWARM_START", 0);
     if (pstart > g_pw_target) pstart = g_pw_target;
     if (pstart > 0) {
         if (pstart < g_pw_mesh) atomic_store(&g_pw_next_mesh, pstart);
@@ -3126,6 +3211,15 @@ static cs_result cs_create(VkPipelineCache cache, VkPipelineCreateFlags flags, v
     cs_result out = cs_compile(V.dev, vk.vkCreateComputePipelines, cache, flags, cs, lay, mod, track);
     vka_shader_unpin(one, 1);
     return out;
+}
+static int cs_disk_warm(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask) {
+    if (VKA_ENV("DM_VK_SKIP_NDVE", 1) && vka_is_ndve_key(cs->key)) return 1;
+    if ((umask | smask) && !vka_shader_img_ok(cs, umask, smask)) return 1;
+    uint32_t smax = V.props.limits.maxComputeSharedMemorySize;
+    if (smax && cs->e->shared > smax) return 0;
+    cs_result out = cs_create(g_pc, 0, cs, lay, umask, smask, 1);
+    if (out.p) { vk.vkDestroyPipeline(V.dev, out.p, NULL); return 1; }
+    return 0;
 }
 static int ps_load_cs(vka_shader *cs, const vka_layout *lay, int prewarm, cs_result *out);
 static int cs_shared_over(const vka_shader *cs) {

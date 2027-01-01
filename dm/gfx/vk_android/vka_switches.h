@@ -46,6 +46,8 @@
     X(DM_OPT_RP_SPLIT_LOG,       0, live, perf, "", 0, "1: log exact vka_rp_end() split reason per pass inside the armed rtdump frame") \
     X(DM_OPT_RT_ALIAS,           0, restart, mem, "", 0, "1: alias overlapping GPU-only non-block_pair slab RTs onto shared VkDeviceMemory via NVN2 (pool, pgen, offset_range)") \
     X(DM_OPT_RT_DUMP,            0, live, perf, "", 0, "1: one-shot render-graph & pool_va RT lifetime dump on the first frame after frame 900 with >=15 render passes") \
+    X(DM_OPT_PREWARM_DISK_ONLY,  0, restart, pso, "", 0, "1: warm pipelines into Turnip disk cache then immediately vkDestroyPipeline (not retained in g_gfx) and purge heap every 64 keys") \
+    X(DM_OPT_PREWARM_RANGE,      VKS_AT_USE, restart, pso, "", 0, "=<START>:<END>: 0-based raw recipe slice of DM_VK_PREWARM_FILE for resumable disk-cache soaking") \
     X(DM_OPT_PREPARE_GUARD,      1, live, pso, "", 0, "0: disable Alpine 180s prepare stall guard and 600s single-thread cap") \
     X(DM_OPT_SAVER_EVICT_FIX,    1, live, tex, "", 0, "0: disable adaptive RAM saver keep-window drop when total > budget or anon < 600 MiB") \
     X(DM_OPT_SHADER_GC_30S,      1, live, shader, "", 0, "0: disable Swap2-Native mallopt purge after >=64 dropped shader modules") \
