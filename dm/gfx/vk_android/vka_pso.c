@@ -1963,7 +1963,8 @@ static int gfx_cached(const gkey_full *fk, uint64_t h, vka_shader *const sh[VKA_
 static int cs_cached(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask, int *made);
 static int cs_disk_warm(vka_shader *cs, const vka_layout *lay, uint64_t umask, uint64_t smask);
 static VkPipeline graphics_from_cache(VkPipelineCache cache, VkPipelineCreateFlags flags, vka_shader *const sh[VKA_NSTAGE], const vka_layout *lay, const vka_gkey *k);
-static _Atomic uint32_t g_dw_slow;
+static _Atomic uint32_t g_dw_slow, g_dw_done, g_dw_last_idx;
+static uint32_t g_pw_range_st, g_pw_range_en;
 static uint64_t pw_self_anon_mb(void) {
     FILE *f = fopen("/proc/self/status", "r");
     if (!f) return 0;
@@ -2500,11 +2501,14 @@ static void *pw_main(void *a) {
                 VLOG("compile of %.1f s on vk-prewarm (disk-only): shaders %016llx / %016llx",
                      dt_ns / 1e9, (unsigned long long)(s0 ? s0->key : 0), (unsigned long long)(s1 ? s1->key : 0));
             }
-            uint32_t dk = atomic_load(&g_pw_checked) + 1;
+            uint32_t dk = atomic_fetch_add(&g_dw_done, 1) + 1;
+            uint32_t cur_idx = g_pw_range_st + i;
+            uint32_t prev = atomic_load(&g_dw_last_idx);
+            while (cur_idx > prev && !atomic_compare_exchange_weak(&g_dw_last_idx, &prev, cur_idx)) {}
             if ((dk & 63) == 0) pw_disk_purge();
             if (dk % 250 == 0 || dk == n)
-                VLOG("[disk-warm] done=%u/%u elapsed_s=%.1f slow_gt1s=%u anon_mb=%llu",
-                     dk, n, (now_ns() - g_pw_t0) / 1e9, (unsigned)atomic_load(&g_dw_slow), (unsigned long long)pw_self_anon_mb());
+                VLOG("disk-warm: %u/%u done=%u elapsed_s=%.1f slow_gt1s=%u anon_mb=%llu",
+                     cur_idx, g_pw_range_en ? g_pw_range_en : n, dk, (now_ns() - g_pw_t0) / 1e9, (unsigned)atomic_load(&g_dw_slow), (unsigned long long)pw_self_anon_mb());
         }
         else if (vka_pw_is_compute(r.kind)) {
             vka_pw_images image = {0};
@@ -2555,8 +2559,8 @@ static void *pw_main(void *a) {
     if (atomic_fetch_add(&g_pw_done, 1) + 1 == (uint32_t)g_pw_threads) {
         if (disk_only) {
             pw_disk_purge();
-            VLOG("[disk-warm] done=%u/%u elapsed_s=%.1f slow_gt1s=%u anon_mb=%llu (flushing disk$0 2s)",
-                 atomic_load(&g_pw_checked), n, (now_ns() - g_pw_t0) / 1e9, (unsigned)atomic_load(&g_dw_slow), (unsigned long long)pw_self_anon_mb());
+            VLOG("disk-warm: finished checked=%u/%u made=%u last_idx=%u elapsed_s=%.1f slow_gt1s=%u anon_mb=%llu (flushing disk$0 2s)",
+                 atomic_load(&g_pw_checked), n, (unsigned)atomic_load(&g_pw_made), (unsigned)atomic_load(&g_dw_last_idx), (now_ns() - g_pw_t0) / 1e9, (unsigned)atomic_load(&g_dw_slow), (unsigned long long)pw_self_anon_mb());
             usleep(2000000);
         }
         int held = atomic_load(&g_prep);   // (0: the hold ended before, the game plays: no purge under its threads' allocations)
@@ -2656,6 +2660,10 @@ static void pw_start(void) {
     int has_range = pw_parse_range(g_pw_load_n, &r_st, &r_en);
     int disk_only = VKA_ENV("DM_OPT_PREWARM_DISK_ONLY", 0) != 0;
     atomic_store(&g_dw_slow, 0);
+    atomic_store(&g_dw_done, 0);
+    atomic_store(&g_dw_last_idx, has_range ? r_st : 0);
+    g_pw_range_st = has_range ? r_st : 0;
+    g_pw_range_en = has_range ? r_en : (g_pw_load_n < max ? g_pw_load_n : max);
     g_pw_target = has_range ? (r_en - r_st) : (g_pw_load_n < max ? g_pw_load_n : max);
     if (nt > 0 && (max || has_range) && !g_pw_load_n) pw_source_start();
     else atomic_store(&g_source_progress, -1);

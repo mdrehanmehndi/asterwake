@@ -70,7 +70,8 @@ void vka_mem_waits(uint64_t *place_ns, uint64_t *place_bytes, uint64_t *place_n,
     *place_ns = atomic_load(&g_place_ns); *place_bytes = atomic_load(&g_place_bytes); *place_n = atomic_load(&g_place_n); *give_ns = atomic_load(&g_give_ns);
     *wait_rec_ns = atomic_load(&g_lkw_rec_ns); *wait_other_ns = atomic_load(&g_lkw_oth_ns);
 }
-static uint64_t g_placed_bytes, g_placed_peak, g_placed_logged;
+static _Atomic uint64_t g_placed_bytes;
+static uint64_t g_placed_peak, g_placed_logged;
 static vkplace g_pfail;   // placements made and failed (vka_placefail.h; under g_pl: place() runs with it held)
 static _Atomic int g_maps_n = -1, g_maps_max;   // the process's memory maps at the last count (maps_tick, below) and vm.max_map_count
 
@@ -729,7 +730,9 @@ static int place(uintptr_t lo, uintptr_t hi, VkDeviceSize *grow, uint32_t head) 
     if (s.bda) s.bda += s.head;
     if (!lock_whole()) pthread_rwlock_wrlock(&g_rw);
     sg_insert(&s);
-    g_placed_bytes += n + s.head; if (g_placed_bytes > g_placed_peak) g_placed_peak = g_placed_bytes; t_place_bytes += n;
+    uint64_t placed = (g_placed_bytes += n + s.head);
+    if (placed > g_placed_peak) g_placed_peak = placed;
+    t_place_bytes += n;
     if (!lock_whole()) pthread_rwlock_unlock(&g_rw);
     vka_mem_grew(n + s.head);   // (its log line outside the table's lock: no log line under a lock another logging thread may wait for)
     return 1;
@@ -772,7 +775,7 @@ static void detach(int i, segvec *v) {   // caller holds g_pl, and g_rw for writ
     g_pend[g_npend].lo = g_sg[i].lo; g_pend[g_npend++].hi = g_sg[i].hi;
     pthread_mutex_unlock(&g_pendmu);
     if (v->n == v->cap) { v->cap = v->cap ? v->cap * 2 : 8; v->s = realloc(v->s, (size_t)v->cap * sizeof *v->s); }
-    v->s[v->n++] = g_sg[i]; g_placed_bytes -= g_sg[i].hi - g_sg[i].lo + g_sg[i].head;
+    v->s[v->n++] = g_sg[i];
     atomic_fetch_add(&g_sg_gen, 1);
     memmove(&g_sg[i], &g_sg[i + 1], (size_t)(g_nsg - i - 1) * sizeof *g_sg); g_nsg--;
 }
@@ -790,6 +793,12 @@ static void seg_free(const seg_t *s, int waited, uint64_t fence) {
     if (waited) { if (s->fd_alias) vk.vkUnmapMemory(V.dev, s->mem); vk.vkDestroyBuffer(V.dev, s->buf, NULL); vk.vkFreeMemory(V.dev, s->mem, NULL); return; }
     static _Atomic int nk; if (atomic_fetch_add(&nk, 1) < 8) VRED("giving back pool memory %#lx+%#zx: the GPU is not known to be done with it (fence %llu%s): its Vulkan memory is kept, not freed",
                                                                (unsigned long)s->lo, (size_t)(s->hi - s->lo), (unsigned long long)fence, vka_hung() ? ", GPU hang" : " not reached in the hang time");
+}
+// Detached pools stay charged through the fence wait and copy, and indefinitely if the wait fails.
+// A join takes over the same charge and retires its old parts with seg_free directly.
+static void unplace_free(const seg_t *s, int waited, uint64_t fence) {
+    seg_free(s, waited, fence);
+    if (waited) g_placed_bytes -= s->hi - s->lo + s->head;
 }
 static void unplace_after(const seg_t *sp, uint64_t fence, int waited, int worker) {
     seg_t s = *sp; size_t n = s.hi - s.lo;
@@ -864,7 +873,7 @@ static void unplace_after(const seg_t *sp, uint64_t fence, int waited, int worke
     void *elsewhere = NULL;
     int restored = 0;
     if (!s.fd_alias && waited && t != MAP_FAILED && VKA_ENV("DM_VK_UNPLACE_REMAP", 0) && (vk.vkMapMemory(V.dev, s.mem, 0, VK_WHOLE_SIZE, 0, &elsewhere) || !elsewhere)) elsewhere = NULL;
-    if (!s.fd_alias && !elsewhere) seg_free(&s, waited, fence);
+    if (!s.fd_alias && !elsewhere) unplace_free(&s, waited, fence);
     // Open: from the driver's vkFreeMemory, which takes the range down (above), to this mremap the guest range has a hole, and another thread's mmap(NULL) (the driver's,
     // libc's malloc: calls this library does not see) could be given part of it. The window is the few microseconds between the two calls, and it cannot be closed here:
     // anything mapped into the range before the free (a reservation, these pages) is taken down by the free, and the free cannot wait until after (the bug above). What
@@ -892,9 +901,9 @@ static void unplace_after(const seg_t *sp, uint64_t fence, int waited, int worke
         }
         munmap(t, n);
     }
-    if (s.fd_alias) seg_free(&s, waited, fence);
+    if (s.fd_alias) unplace_free(&s, waited, fence);
     if (elsewhere) {
-        vk.vkUnmapMemory(V.dev, s.mem); seg_free(&s, waited, fence);
+        vk.vkUnmapMemory(V.dev, s.mem); unplace_free(&s, waited, fence);
         if (msync((void *)s.lo, n, MS_ASYNC)) {   // the free took the range down after all: the bytes are lost
             static int nr; if (nr++ < 4) VRED("DM_VK_UNPLACE_REMAP: the driver's vkFreeMemory took down pool memory %#lx+%#zx after the anonymous pages moved in: the experiment fails on this driver (the bytes are lost)", (unsigned long)s.lo, n);
             restored = 0;
@@ -993,8 +1002,10 @@ static struct { uintptr_t lo, hi; } g_give_drop;   // under g_pendmu
 // detach from racing it. Wait for a give-back already detached, including one preparing
 // to enter the FIFO. The worker needs neither g_pl nor the guest SVC's mapping lock.
 static void give_map_wait(uintptr_t lo, uintptr_t hi, int release) {
+    // At either saver level a full, untracked alias about to be unmapped
+    // needs no copy into resident memory. give_restore still publishes it.
     int drop = release && lo >= g_give_region[1].lo && hi <= g_give_region[1].hi &&
-               vklr_strong(VKA_ENV("DM_VK_RAM_SAVER", 0));
+               VKA_ENV("DM_VK_RAM_SAVER", 0) > 0;
     for (;;) {
         pthread_mutex_lock(&g_pendmu);
         if (!pend_overlaps(lo, hi)) {
@@ -1083,7 +1094,7 @@ static void give_segment(const seg_t *s, uint64_t fence, int waited) {
     pend_done(s->lo, s->hi);   // also wakes the host pre-write callers
     // Destroying the independent driver map cannot take down the new guest map.
     uint64_t retire = mono_ns();
-    seg_free(s, !vka_hung(), fence);
+    unplace_free(s, !vka_hung(), fence);
     VLOGQ(mem, "async pool give-back %#lx+%#zx: setup %.1f ms, locks %.1f ms, protect and copy %.1f ms, publish %.1f ms, driver retire %.1f ms, skipped %zu of %zu pages, decommit %d",
           (unsigned long)s->lo, n, (staged - t0) / 1e6, (t.locked - t.start) / 1e6, (t.copied - t.locked) / 1e6,
           (t.published - t.copied) / 1e6, (mono_ns() - retire) / 1e6, n / VKFB_PG - t.pages, n / VKFB_PG, t.dropped);
@@ -2511,7 +2522,7 @@ static void fr_report(void) {
 static void fb_fresh(uintptr_t d, uintptr_t s, size_t n) {
     const uintptr_t end = d + n;
     if (end <= d || (s < end && s + n > d)) return;
-    size_t skipped = 0;
+    size_t skipped = 0, covered = 0;
     uint64_t t0 = 0, f = 0;
     for (uintptr_t at = d; at < end;) {
         // Pieces are sorted and disjoint. Look up each by address because a
@@ -2532,11 +2543,13 @@ static void fb_fresh(uintptr_t d, uintptr_t s, size_t n) {
         int more = lo + 1 < g_fb.n && g_fb.p[lo + 1].lo < end;
         pthread_mutex_unlock(&g_fbmu);
         if (at == d) t0 = mono_ns();
+        // Count every destination byte in this piece, even on partially written pages.
+        covered += (p.hi < end ? p.hi : end) - (p.lo > at ? p.lo : at);
         f += vkfb_fresh(g_fb_fd, &p, at, s + (at - d), end - at, &skipped);
         if (!more) break;
         at = p.hi;
     }
-    atomic_fetch_add(&g_fr.bytes, n); atomic_fetch_add(&g_fr.fresh, f); atomic_fetch_add(&g_fr.ns, mono_ns() - t0);
+    atomic_fetch_add(&g_fr.bytes, covered); atomic_fetch_add(&g_fr.fresh, f); atomic_fetch_add(&g_fr.ns, mono_ns() - t0);
     fr_add(&g_fr.runs, skipped);   // once per copy even if several short runs were left alone
     uint64_t k = atomic_fetch_add(&g_fr.n, 1) + 1;
     if (k <= 4 || !(k & 1023)) fr_report();
